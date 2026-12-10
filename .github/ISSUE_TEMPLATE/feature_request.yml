@@ -1,0 +1,17 @@
+name: Feature Request / New Base Distro Support
+description: Suggest an improvement or request support for another base distribution
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: input
+    id: target_distro
+    attributes:
+      label: Target Base ISO / Distribution (if applicable)
+      placeholder: "e.g., Debian 12 Live, Pop!_OS 24.04, Zorin OS 17"
+  - type: textarea
+    id: proposal
+    attributes:
+      label: What would you like IsoForge Studio to do?
+      description: Describe the workflow improvement, customization option, or base distro support you would like to see.
+    validations:
+      required: true

@@ -1,0 +1,80 @@
+name: Bug Report
+description: Report a build, customization, or QEMU boot issue in IsoForge Studio
+title: "[Bug]: "
+labels: ["bug", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for testing **IsoForge Studio**! Please fill out the details below so we can reproduce the issue quickly.
+
+  - type: input
+    id: host_distro
+    attributes:
+      label: Host Operating System
+      description: Which Linux distribution and desktop environment are you running IsoForge Studio on?
+      placeholder: "e.g., Linux Mint 22.3 Cinnamon, Ubuntu 24.04.1 LTS, Debian 12"
+    validations:
+      required: true
+
+  - type: input
+    id: base_iso
+    attributes:
+      label: Base ISO Filename
+      description: Exact filename of the source ISO you loaded in Step 1.
+      placeholder: "e.g., linuxmint-22.3-cinnamon-64bit.iso or ubuntu-24.04.1-desktop-amd64.iso"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: pipeline_step
+    attributes:
+      label: Where did the issue occur?
+      options:
+        - "Step 1: Base System / ISO Extraction"
+        - "Step 2: Desktop & Appearance Configurator"
+        - "Step 3: Custom Themes & Assets"
+        - "Step 4: Packages & Shell (systemd-nspawn)"
+        - "Step 5: OS Branding & Boot"
+        - "Step 6: Build Final ISO / QEMU Preview"
+        - "Project Save / Reopen (.isoforge)"
+        - "Installation / Packaging (.deb)"
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Describe what went wrong and what you expected to happen instead.
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to Reproduce
+      description: List the steps to trigger this behavior.
+      value: |
+        1. Open IsoForge Studio and load base ISO...
+        2. Configure...
+        3. Click...
+    validations:
+      required: true
+
+  - type: textarea
+    id: system_info
+    attributes:
+      label: System Information (isoforge-system-info.txt)
+      description: |
+        Open **Menu → About IsoForge Studio → Troubleshooting → System Information** inside the app, click **Copy**, and paste the contents below.
+      render: text
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Technical Output Details / Terminal Logs (Optional)
+      description: Expand **Technical Output Details** at the bottom of IsoForge Studio and paste any relevant error lines here.
+      render: shell
