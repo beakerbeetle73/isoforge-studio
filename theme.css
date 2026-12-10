@@ -1,0 +1,132 @@
+/* IsoForge Studio — ScaraLinux Cybernetic Theme */
+
+@define-color accent_bg_color #00b8d4;
+@define-color accent_fg_color #071018;
+@define-color accent_color #00e5ff;
+
+window {
+    background-color: #0b0f17;
+    color: #e6edf3;
+}
+
+headerbar {
+    background: linear-gradient(90deg, #0d1522 0%, #111c2d 50%, #1a1410 100%);
+    border-bottom: 1px solid alpha(#00e5ff, 0.25);
+    box-shadow: 0 2px 10px rgba(0, 0, 0, 0.45);
+}
+
+/* Hero Branding Card */
+.isoforge-hero {
+    background: linear-gradient(135deg, rgba(0, 229, 255, 0.14) 0%, rgba(16, 24, 38, 0.92) 55%, rgba(255, 140, 0, 0.16) 100%);
+    border: 1px solid alpha(#00e5ff, 0.35);
+    border-radius: 14px;
+    padding: 16px 20px;
+    margin-bottom: 8px;
+}
+
+.hero-title {
+    font-size: 20px;
+    font-weight: 800;
+    color: #00e5ff;
+    letter-spacing: 0.5px;
+}
+
+.hero-subtitle {
+    font-size: 13px;
+    color: #b0c4de;
+}
+
+/* Step & Status Pills */
+.step-badge {
+    background: linear-gradient(90deg, #00b8d4, #00e5ff);
+    color: #061018;
+    font-weight: 800;
+    font-size: 11px;
+    border-radius: 999px;
+    padding: 3px 10px;
+}
+
+.amber-badge {
+    background: linear-gradient(90deg, #ff6d00, #ff9e00);
+    color: #140a00;
+    font-weight: 800;
+    font-size: 11px;
+    border-radius: 999px;
+    padding: 3px 10px;
+}
+
+/* Elevated Preference Cards */
+preferencesgroup > box > list,
+.boxed-list {
+    background-color: #121926;
+    border: 1px solid alpha(#00e5ff, 0.18);
+    border-radius: 12px;
+}
+
+/* Primary Cyan & Secondary Amber Action Buttons */
+button.suggested-action {
+    background: linear-gradient(135deg, #00c4e0 0%, #0091ea 100%);
+    color: #041019;
+    font-weight: 700;
+    border-radius: 8px;
+    box-shadow: 0 2px 8px alpha(#00e5ff, 0.25);
+}
+
+button.suggested-action:hover {
+    background: linear-gradient(135deg, #18ffff 0%, #00b0ff 100%);
+}
+
+button.amber-action {
+    background: linear-gradient(135deg, #ff8f00 0%, #ff6d00 100%);
+    color: #160900;
+    font-weight: 700;
+    border-radius: 8px;
+}
+
+button.destructive-action {
+    background: linear-gradient(135deg, #ff5252 0%, #d50000 100%);
+    color: #ffffff;
+    font-weight: 700;
+    border-radius: 8px;
+}
+
+/* Live Build Log Console */
+textview.build-console,
+textview.build-console text {
+    background-color: #070a10;
+    color: #64ffda;
+    font-family: "JetBrains Mono", "Fira Code", monospace;
+    font-size: 12px;
+}
+
+/* Sidebar Navigation & Workspace Card */
+.ws-badge-card {
+    background: linear-gradient(135deg, rgba(0, 229, 255, 0.12), rgba(255, 140, 0, 0.10));
+    border: 1px solid alpha(#00e5ff, 0.35);
+    border-radius: 10px;
+    padding: 4px;
+}
+
+.navigation-sidebar row {
+    border-radius: 8px;
+    margin: 2px 0;
+    transition: all 150ms ease;
+}
+
+.navigation-sidebar row:selected {
+    background: linear-gradient(90deg, rgba(0, 229, 255, 0.22) 0%, rgba(0, 145, 234, 0.12) 100%);
+    border-left: 3px solid #00e5ff;
+    color: #ffffff;
+}
+
+/* Progress Bar & Docked Footer */
+progressbar trough {
+    background-color: #162032;
+    border-radius: 999px;
+    min-height: 8px;
+}
+
+progressbar progress {
+    background: linear-gradient(90deg, #00e5ff 0%, #ff9100 100%);
+    border-radius: 999px;
+}
