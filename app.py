@@ -40,7 +40,7 @@ def _load_studio_theme():
 
 def resolve_bundled_icon() -> str:
     candidates = [
-        resolve_bundled_icon(),
+        os.path.expanduser("~/ScaraLinux-Branding-Assets/icons/scaralinux-logo-128x128.png"),
         "/usr/share/icons/hicolor/128x128/apps/isoforge-studio.png",
         "/opt/isoforge-studio/assets/isoforge-studio.png",
     ]
