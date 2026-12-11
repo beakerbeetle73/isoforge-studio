@@ -9,7 +9,7 @@ gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
 from gi.repository import Gtk, Adw, GLib, Gdk, Gio
 
-from isoforge.workspace import SafeWorkspace
+from isoforge.workspace import SafeWorkspace, slugify_project, get_free_space_gb, inspect_iso_layout
 from isoforge.nspawn_runner import NspawnRunner
 from isoforge.preview_vm import QemuPreviewRunner
 
@@ -35,6 +35,19 @@ def _load_studio_theme():
             provider,
             Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION,
         )
+
+
+
+def resolve_bundled_icon() -> str:
+    candidates = [
+        resolve_bundled_icon(),
+        "/usr/share/icons/hicolor/128x128/apps/isoforge-studio.png",
+        "/opt/isoforge-studio/assets/isoforge-studio.png",
+    ]
+    for path in candidates:
+        if os.path.isfile(path):
+            return path
+    return ""
 
 
 class IsoForgeWindow(Adw.ApplicationWindow):
@@ -123,7 +136,7 @@ class IsoForgeWindow(Adw.ApplicationWindow):
 
         hero = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=14)
         hero.add_css_class("isoforge-hero")
-        emblem_path = os.path.expanduser("~/ScaraLinux-Branding-Assets/icons/scaralinux-logo-128x128.png")
+        emblem_path = resolve_bundled_icon()
         if os.path.exists(emblem_path):
             emblem = Gtk.Image.new_from_file(emblem_path)
             emblem.set_pixel_size(52)

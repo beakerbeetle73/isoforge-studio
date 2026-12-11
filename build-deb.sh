@@ -2,7 +2,7 @@
 set -e
 
 PKG_NAME="isoforge-studio"
-VERSION="1.0.0"
+VERSION="${1:-1.1.0}"
 ARCH="all"
 BUILD_ROOT="build/deb-pkg"
 OUT_DIR="dist"

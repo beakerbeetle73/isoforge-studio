@@ -1,3 +1,44 @@
+import re
+import shutil
+import subprocess
+
+
+def slugify_project(name: str) -> str:
+    slug = re.sub(r"[^a-zA-Z0-9_-]+", "-", (name or "").strip().lower()).strip("-")
+    return slug[:40] or "default"
+
+
+def get_free_space_gb(path: str = "/var/tmp") -> float:
+    target = Path(path)
+    while not target.exists() and target != target.parent:
+        target = target.parent
+    usage = shutil.disk_usage(str(target))
+    return usage.free / (1024 ** 3)
+
+
+def inspect_iso_layout(iso_path: str) -> dict:
+    """Inspect ISO entries with xorriso before unpacking to detect casper vs live layouts."""
+    try:
+        out = subprocess.check_output(
+            ["xorriso", "-indev", iso_path, "-find", "/", "-maxdepth", "2"],
+            stderr=subprocess.DEVNULL,
+            text=True,
+        )
+    except Exception as exc:
+        return {"supported": False, "layout": "unknown", "error": str(exc)}
+
+    entries = {line.strip().strip("'") for line in out.splitlines() if line.strip()}
+    if "/casper" in entries:
+        return {"supported": True, "layout": "casper", "error": ""}
+    if "/live" in entries:
+        return {"supported": True, "layout": "live", "error": ""}
+    return {
+        "supported": False,
+        "layout": "unsupported",
+        "error": "No /casper (Ubuntu/Mint) or /live (Debian) directory found inside ISO.",
+    }
+
+
 import os
 import re
 import signal
@@ -7,6 +48,14 @@ from pathlib import Path
 BASE_WORKDIR = Path("/var/tmp/isoforge-default")
 
 class SafeWorkspace:
+    def switch_project(self, project_name: str):
+        slug = slugify_project(project_name)
+        self.root = Path(f"/var/tmp/isoforge-{slug}")
+        self.iso_extract = self.root / "iso_extract"
+        self.rootfs = self.root / "rootfs"
+        self.work = self.root / "work"
+        return self.root
+
     def __init__(self, project_dir: Path = BASE_WORKDIR):
         resolved = project_dir.resolve()
         if not str(resolved).startswith("/var/tmp/isoforge-"):
