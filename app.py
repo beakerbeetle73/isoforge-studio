@@ -890,6 +890,8 @@ class IsoForgeWindow(Adw.ApplicationWindow):
         }
 
     def _apply_project_data(self, data: dict):
+        proj_slug = data.get("distro_id") or data.get("distro_name") or "default"
+        self.ws.switch_project(proj_slug)
         self.base_iso_path = data.get("base_iso_path", "")
         self.de_wallpaper_path = data.get("de_wallpaper_path", "")
         self.de_gtk_archive_path = data.get("de_gtk_archive_path", "")
