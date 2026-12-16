@@ -12,7 +12,7 @@ from isoforge.preview_vm import QemuPreviewRunner
 
 APP_ID = "io.github.beakerbeetle73.IsoForgeStudio"
 APP_NAME = "IsoForge Studio"
-APP_VERSION = "1.2.0-visual"
+APP_VERSION = "1.2.0-beta.1"
 
 def resolve_bundled_icon() -> str:
     for p in [
