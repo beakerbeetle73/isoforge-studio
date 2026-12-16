@@ -1,1092 +1,765 @@
 #!/usr/bin/env python3
-import json
-import os
-import shutil
-import sys
-import threading
 import gi
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
-from gi.repository import Gtk, Adw, GLib, Gdk, Gio
+from gi.repository import Gtk, Adw, Gdk, Gio, GLib
 
+import json, os, re, threading
+from pathlib import Path
 from isoforge.workspace import SafeWorkspace, slugify_project, get_free_space_gb, inspect_iso_layout
 from isoforge.nspawn_runner import NspawnRunner
 from isoforge.preview_vm import QemuPreviewRunner
 
-STEPS = [
-    ("source",   "Step 1: Base System",         "Extract a base Linux ISO",              "folder-download-symbolic"),
-    ("visual",   "Step 2: Visual DE Editor",    "Live Wayland GNOME Shell &amp; Tweaks",  "applications-graphics-symbolic"),
-    ("themes",   "Step 3: DE Themes &amp; GDM", "Wallpapers, GTK/Icon packs &amp; login", "preferences-desktop-theme-symbolic"),
-    ("packages", "Step 4: Apps and Tweaks",     "Debloat, install apps, and commands",    "package-x-generic-symbolic"),
-    ("boot",     "Step 5: Boot, Splash &amp; GRUB", "OS name, Plymouth splash &amp; GRUB2", "preferences-system-symbolic"),
-    ("build",    "Step 6: Test and Export",     "Build final ISO and test in QEMU",       "media-optical-symbolic"),
-]
-
-
-def _load_studio_theme():
-    style_mgr = Adw.StyleManager.get_default()
-    style_mgr.set_color_scheme(Adw.ColorScheme.FORCE_DARK)
-    css_file = os.path.join(os.path.dirname(os.path.abspath(__file__)), "theme.css")
-    if os.path.exists(css_file):
-        provider = Gtk.CssProvider()
-        provider.load_from_path(css_file)
-        Gtk.StyleContext.add_provider_for_display(
-            Gdk.Display.get_default(),
-            provider,
-            Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION,
-        )
-
-
+APP_ID = "io.github.beakerbeetle73.IsoForgeStudio"
+APP_NAME = "IsoForge Studio"
+APP_VERSION = "1.2.0-visual"
 
 def resolve_bundled_icon() -> str:
-    candidates = [
+    for p in [
         os.path.expanduser("~/ScaraLinux-Branding-Assets/icons/scaralinux-logo-128x128.png"),
         "/usr/share/icons/hicolor/128x128/apps/isoforge-studio.png",
         "/opt/isoforge-studio/assets/isoforge-studio.png",
-    ]
-    for path in candidates:
-        if os.path.isfile(path):
-            return path
+    ]:
+        if os.path.isfile(p):
+            return p
     return ""
 
+def extract_theme_palette(theme_dir: Path) -> dict:
+    pal = {"bg": "#242424", "fg": "#f2f2f2", "header": "#1b1b1b", "accent": "#3584e4", "panel": "rgba(20, 20, 24, 0.88)"}
+    for rel in ("gtk-3.0/gtk.css", "gtk-4.0/gtk.css", "cinnamon/cinnamon.css"):
+        css_file = theme_dir / rel
+        if not css_file.is_file():
+            continue
+        try:
+            text = css_file.read_text(errors="ignore")[:30000]
+            if any(k in theme_dir.name.lower() for k in ("light", "white", "day", "latte")):
+                pal.update({"bg": "#f6f5f4", "fg": "#241f31", "header": "#ebebeb", "panel": "rgba(240, 240, 244, 0.90)"})
+            for key, pat in [("accent", r"accent_bg_color|theme_selected_bg_color"), ("bg", r"window_bg_color|theme_bg_color"), ("fg", r"window_fg_color|theme_fg_color")]:
+                m = re.search(rf"@define-color\s+(?:{pat})\s+(#[0-9a-fA-F]{{6}})", text)
+                if m:
+                    pal[key] = m.group(1)
+            break
+        except Exception:
+            pass
+    return pal
 
-class IsoForgeWindow(Adw.ApplicationWindow):
-    def __init__(self, app):
-        super().__init__(application=app, title="IsoForge Studio")
-        _load_studio_theme()
+class IsoForgeVisualWindow(Adw.ApplicationWindow):
+    def __init__(self, app: Adw.Application):
+        super().__init__(application=app, title=APP_NAME)
+        self.set_default_size(1260, 820)
         self.ws = SafeWorkspace()
         self.nspawn = NspawnRunner(self.ws)
         self.qemu = QemuPreviewRunner(self.ws)
-        self.is_fullscreen = True
-        self.current_project_file = None
-        self.base_iso_path = ""
-        self._allow_close = False
-        self.fullscreen()
-        self.connect("close-request", self._on_close_request)
+        self.iso_path = ""
+        self.output_iso = str(Path.home() / "IsoForge-Custom.iso")
+        self.is_extracted = False
+        self.state = {
+            "distro_name": "ScaraLinux", "distro_id": "scaralinux", "version": "1.0",
+            "hostname": "scaralinux-live", "wallpaper_path": "", "menu_icon_path": resolve_bundled_icon(),
+            "gtk_theme": "Mint-Y-Dark", "icon_theme": "Mint-Y", "gtk_archive_path": "",
+            "icon_archive_path": "", "gdm_banner_text": "Welcome to ScaraLinux",
+            "panel_position": "bottom", "grub_bg_path": "", "grub_timeout": 5,
+            "grub_highlight": "#3584e4", "plymouth_logo_path": resolve_bundled_icon(),
+            "compression": "zstd", "removed_packages": [], "extra_packages": "",
+        }
+        self._css_provider = Gtk.CssProvider()
+        Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), self._css_provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+        self._build_ui()
+        self._apply_canvas_css()
+        self._sync_preview_widgets()
 
+    def _build_ui(self):
+        self.toast_overlay = Adw.ToastOverlay()
+        self.set_content(self.toast_overlay)
         root_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
-        self.split = Adw.NavigationSplitView(vexpand=True, min_sidebar_width=290)
+        self.toast_overlay.set_child(root_box)
 
-        # --- LEFT SIDEBAR: Sequential 6-Step Pipeline ---
-        sb_view = Adw.ToolbarView()
-        sb_header = Adw.HeaderBar()
-        logo_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        logo_path = os.path.expanduser("~/ScaraLinux-Branding-Assets/icons/scaralinux-logo-48x48.png")
-        if os.path.exists(logo_path):
-            logo_img = Gtk.Image.new_from_file(logo_path)
-            logo_img.set_pixel_size(28)
-            logo_box.append(logo_img)
-        logo_box.append(Adw.WindowTitle(title="IsoForge Studio", subtitle="ScaraLinux Build Engine"))
-        sb_header.set_title_widget(logo_box)
-        sb_view.add_top_bar(sb_header)
+        header = Adw.HeaderBar()
+        root_box.append(header)
 
-        sb_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
-        sb_box.set_margin_top(12)
-        sb_box.set_margin_bottom(12)
-        sb_box.set_margin_start(10)
-        sb_box.set_margin_end(10)
+        self.btn_change_iso = Gtk.Button(label="Change ISO", icon_name="document-open-symbolic", visible=False)
+        self.btn_change_iso.connect("clicked", self._on_choose_iso)
+        header.pack_start(self.btn_change_iso)
 
-        self.ws_badge = Gtk.Label(xalign=0, wrap=True)
-        self.ws_badge.set_margin_start(8)
-        self.ws_badge.set_margin_end(8)
-        self.ws_badge.set_margin_top(6)
-        self.ws_badge.set_margin_bottom(6)
-        ws_frame = Gtk.Frame(child=self.ws_badge)
-        ws_frame.add_css_class("ws-badge-card")
-        sb_box.append(ws_frame)
+        self.btn_save = Gtk.Button(icon_name="document-save-symbolic", tooltip_text="Save .isoforge Project", visible=False)
+        self.btn_save.connect("clicked", self._on_save_project)
+        header.pack_start(self.btn_save)
 
-        self.nav_list = Gtk.ListBox()
-        self.nav_list.add_css_class("navigation-sidebar")
-        for idx, (pid, title, subtitle, icon) in enumerate(STEPS):
-            row = Adw.ActionRow(title=title, subtitle=subtitle)
-            row.add_prefix(Gtk.Image.new_from_icon_name(icon))
-            row.add_suffix(Gtk.Image.new_from_icon_name("go-next-symbolic"))
-            row.page_id = pid
-            row.step_idx = idx
-            self.nav_list.append(row)
+        self.view_stack = Adw.ViewStack()
+        self.view_switcher = Adw.ViewSwitcher(stack=self.view_stack, policy=Adw.ViewSwitcherPolicy.WIDE, visible=False)
+        self.welcome_title = Adw.WindowTitle(title=APP_NAME, subtitle="Visual Linux ISO Builder")
+        header.set_title_widget(self.welcome_title)
+        self._header = header
 
-        sb_box.append(self.nav_list)
-        sb_view.set_content(sb_box)
-        self.split.set_sidebar(Adw.NavigationPage(title="Build Steps", child=sb_view))
+        self.btn_chroot = Gtk.Button(child=Adw.ButtonContent(icon_name="utilities-terminal-symbolic", label="Chroot Shell"), tooltip_text="Open a root terminal inside the unpacked distro rootfs (apt, .deb, /etc/skel)", visible=False)
+        self.btn_chroot.connect("clicked", self._on_open_chroot)
+        header.pack_end(self.btn_chroot)
+        self.btn_qemu = Gtk.Button(child=Adw.ButtonContent(icon_name="media-playback-start-symbolic", label="Boot in QEMU"), tooltip_text="Boot the built custom ISO inside a live QEMU virtual machine", visible=False)
+        self.btn_qemu.set_sensitive(os.path.isfile(self.output_iso))
+        self.btn_qemu.connect("clicked", self._on_test_qemu)
+        header.pack_end(self.btn_qemu)
 
-        # --- RIGHT CONTENT AREA ---
-        ct_view = Adw.ToolbarView()
-        ct_header = Adw.HeaderBar()
-        self.page_title_widget = Adw.WindowTitle(title="Step 1: Base System", subtitle="Choose the starting OS image")
-        ct_header.set_title_widget(self.page_title_widget)
-        self._setup_file_menu(ct_header)
+        self.btn_build = Gtk.Button(label="Build & Save ISO", visible=False)
+        self.btn_build.add_css_class("suggested-action")
+        self.btn_build.connect("clicked", self._on_build_iso)
+        header.pack_end(self.btn_build)
 
-        self.fs_btn = Gtk.Button(icon_name="view-restore-symbolic", tooltip_text="Toggle Full Screen")
-        self.fs_btn.connect("clicked", self.toggle_fullscreen)
-        ct_header.pack_end(self.fs_btn)
-        ct_view.add_top_bar(ct_header)
+        self.progress_bar = Gtk.ProgressBar(visible=False)
+        root_box.append(self.progress_bar)
 
-        self.stack = Gtk.Stack(transition_type=Gtk.StackTransitionType.SLIDE_LEFT_RIGHT, vhomogeneous=False, vexpand=True)
-        self.stack.add_named(self._page_source(), "source")
-        self.stack.add_named(self._page_visual(), "visual")
-        self.stack.add_named(self._page_themes(), "themes")
-        self.stack.add_named(self._page_packages(), "packages")
-        self.stack.add_named(self._page_boot(), "boot")
-        self.stack.add_named(self._page_build(), "build")
+        # Main Screen Switcher: "welcome" (Load ISO) -> "studio" (3-Tab Visual Editor)
+        self.main_stack = Gtk.Stack(transition_type=Gtk.StackTransitionType.CROSSFADE, vexpand=True)
+        root_box.append(self.main_stack)
 
-        content_wrap = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12, vexpand=True)
-        content_wrap.set_margin_top(12)
-        content_wrap.set_margin_start(16)
-        content_wrap.set_margin_end(16)
+        self.main_stack.add_named(self._build_welcome_page(), "welcome")
+        self.main_stack.add_named(self.view_stack, "studio")
 
-        hero = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=14)
-        hero.add_css_class("isoforge-hero")
-        emblem_path = resolve_bundled_icon()
-        if os.path.exists(emblem_path):
-            emblem = Gtk.Image.new_from_file(emblem_path)
-            emblem.set_pixel_size(52)
-            hero.append(emblem)
+        self.view_stack.add_titled_with_icon(self._build_desktop_studio_tab(), "desktop", "Desktop Studio", "preferences-desktop-wallpaper-symbolic")
+        self.view_stack.add_titled_with_icon(self._build_boot_studio_tab(), "boot", "Boot & Splash", "system-reboot-symbolic")
+        self.view_stack.add_titled_with_icon(self._build_identity_apps_tab(), "apps", "OS & Apps", "view-app-grid-symbolic")
 
-        hero_text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4, hexpand=True, valign=Gtk.Align.CENTER)
-        h_title = Gtk.Label(label="SCARALINUX ISOFORGE STUDIO", xalign=0)
-        h_title.add_css_class("hero-title")
-        h_sub = Gtk.Label(label="Build, theme, test in QEMU, and export bootable Ubuntu-based images", xalign=0, wrap=True)
-        h_sub.add_css_class("hero-subtitle")
-        hero_text.append(h_title)
-        hero_text.append(h_sub)
-        hero.append(hero_text)
+        log_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8, margin_start=12, margin_end=12, margin_top=4, margin_bottom=4)
+        root_box.append(log_bar)
+        self.log_toggle = Gtk.ToggleButton(label="Build Console", icon_name="utilities-terminal-symbolic")
+        self.log_toggle.add_css_class("flat")
+        log_bar.append(self.log_toggle)
+        self.lbl_bottom_status = Gtk.Label(label=f"Ready  •  {get_free_space_gb('/var/tmp'):.1f} GB free on /var/tmp", xalign=0, hexpand=True)
+        self.lbl_bottom_status.add_css_class("dim-label")
+        log_bar.append(self.lbl_bottom_status)
 
-        pill_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6, valign=Gtk.Align.CENTER)
-        p1 = Gtk.Label(label="NOBLE 24.04 BASE")
-        p1.add_css_class("step-badge")
-        p2 = Gtk.Label(label="QEMU / KVM READY")
-        p2.add_css_class("amber-badge")
-        pill_box.append(p1)
-        pill_box.append(p2)
-        hero.append(pill_box)
+        self.log_revealer = Gtk.Revealer()
+        self.log_toggle.bind_property("active", self.log_revealer, "reveal-child", 0)
+        root_box.append(self.log_revealer)
+        log_scroll = Gtk.ScrolledWindow(min_content_height=150)
+        self.log_buffer = Gtk.TextBuffer()
+        log_scroll.set_child(Gtk.TextView(buffer=self.log_buffer, editable=False, monospace=True))
+        self.log_revealer.set_child(log_scroll)
 
-        content_wrap.append(hero)
-        content_wrap.append(self.stack)
-
-        scroll = Gtk.ScrolledWindow(child=content_wrap, vexpand=True)
-        ct_view.set_content(scroll)
-        self.split.set_content(Adw.NavigationPage(title="Editor", child=ct_view))
-
-        self.nav_list.connect("row-selected", self._on_step_selected)
-        self.nav_list.select_row(self.nav_list.get_row_at_index(0))
-        root_box.append(self.split)
-
-        # --- DOCKED PROGRESS & HALT FOOTER ---
-        footer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
-        footer.set_margin_top(12)
-        footer.set_margin_bottom(14)
-        footer.set_margin_start(24)
-        footer.set_margin_end(24)
-
-        status_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
-        self.status_lbl = Gtk.Label(label="Ready — Start with Step 1 or continue if a workspace is already loaded.", xalign=0, hexpand=True)
-        self.status_lbl.add_css_class("heading")
-        status_row.append(self.status_lbl)
-
-        self.halt_btn = Gtk.Button(label="Stop / Halt Process", sensitive=False)
-        self.halt_btn.add_css_class("destructive-action")
-        self.halt_btn.connect("clicked", self.on_halt)
-        status_row.append(self.halt_btn)
-        footer.append(status_row)
-
-        self.pbar = Gtk.ProgressBar(show_text=True, text="0%")
-        footer.append(self.pbar)
-
-        exp = Gtk.Expander(label="Technical Output Details")
-        log_scroll = Gtk.ScrolledWindow(min_content_height=130)
-        self.log_view = Gtk.TextView(editable=False, monospace=True)
-        self.log_view.add_css_class("build-console")
-        self.log_buf = self.log_view.get_buffer()
-        log_scroll.set_child(self.log_view)
-        exp.set_child(log_scroll)
-        footer.append(exp)
-
-        root_box.append(Gtk.Separator())
-        root_box.append(footer)
-        self.set_content(root_box)
-        self.refresh_workspace_status()
-
-    def refresh_workspace_status(self):
-        self._auto_scan_visual_assets(silent=True)
-        ready = (self.ws.rootfs / "bin/bash").exists()
-        if ready:
-            self.ws_badge.set_markup("<b>Workspace: Ready</b>\n<small>Unpacked OS found in /var/tmp/isoforge-default</small>")
-        else:
-            self.ws_badge.set_markup("<b>Workspace: Empty</b>\n<small>Complete Step 1 to load an OS first</small>")
-
-    def go_to_step(self, index: int):
-        row = self.nav_list.get_row_at_index(index)
-        if row:
-            self.nav_list.select_row(row)
-
-    def _on_step_selected(self, _listbox, row):
-        if not row:
-            return
-        pid, title, subtitle, _ = STEPS[row.step_idx]
-        self.stack.set_visible_child_name(pid)
-        self.page_title_widget.set_title(title.replace("&amp;", "&"))
-        self.page_title_widget.set_subtitle(subtitle.replace("&amp;", "&"))
-
-    def _wrap_step(self, content_box, next_step_idx=None, next_label=None):
-        if next_step_idx is not None and next_label:
-            nav_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
-            nav_bar.set_margin_top(12)
-            next_btn = Gtk.Button(label=next_label, halign=Gtk.Align.END, hexpand=True)
-            next_btn.add_css_class("suggested-action")
-            next_btn.add_css_class("pill")
-            next_btn.connect("clicked", lambda _: self.go_to_step(next_step_idx))
-            nav_bar.append(next_btn)
-            content_box.append(nav_bar)
-
-        clamp = Adw.Clamp(maximum_size=840, child=content_box, vexpand=True)
-        clamp.set_margin_top(24)
-        clamp.set_margin_bottom(24)
-        clamp.set_margin_start(24)
-        clamp.set_margin_end(24)
-        return clamp
-
-    def _pick_file_generic(self, title: str, mime_types: list[str], filter_label: str, target_attr: str, row_widget: Adw.ActionRow):
-        dlg = Gtk.FileDialog(title=title)
-        f_filter = Gtk.FileFilter()
-        f_filter.set_name(filter_label)
-        for m in mime_types:
-            f_filter.add_mime_type(m)
-        filters = Gio.ListStore.new(Gtk.FileFilter)
-        filters.append(f_filter)
-        dlg.set_filters(filters)
-
-        def on_done(dialog, res):
-            try:
-                gfile = dialog.open_finish(res)
-                if gfile and gfile.get_path():
-                    fpath = gfile.get_path()
-                    setattr(self, target_attr, fpath)
-                    row_widget.set_subtitle(fpath)
-            except Exception:
-                pass
-
-        dlg.open(self, None, on_done)
-
-    def _page_source(self):
-        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=20)
-        grp = Adw.PreferencesGroup(
-            title="Start Your Custom OS Project",
-            description="Every custom ISO begins by extracting a base Linux .iso into the isolated workspace."
+    def _build_welcome_page(self) -> Gtk.Widget:
+        status_page = Adw.StatusPage(
+            icon_name="media-optical-symbolic",
+            title="Load a Base Linux ISO to Start",
+            description="Drag and drop an .iso file anywhere here, or click below to select one.\nIsoForge will unpack the system and open the live visual desktop &amp; boot studio.",
         )
-        r1 = Adw.ActionRow(
-            title="Unpack a Base ISO File",
-            subtitle="Extracts and merges SquashFS layers from a Zorin OS or Ubuntu .iso"
-        )
-        b1 = Gtk.Button(label="Browse ISO…", valign=Gtk.Align.CENTER)
-        b1.add_css_class("suggested-action")
-        b1.connect("clicked", self.on_pick_iso)
-        r1.add_suffix(b1)
-        grp.add(r1)
+        drop_iso = Gtk.DropTarget.new(Gio.File, Gdk.DragAction.COPY)
+        drop_iso.connect("drop", self._on_welcome_iso_drop)
+        status_page.add_controller(drop_iso)
 
+        btn_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12, halign=Gtk.Align.CENTER)
+        status_page.set_child(btn_box)
 
-        box.append(grp)
-        return self._wrap_step(box, next_step_idx=1, next_label="Next: Step 2 (Visual DE Editor) →")
+        btn_big_open = Gtk.Button(label="Open Base Linux ISO…")
+        btn_big_open.add_css_class("suggested-action")
+        btn_big_open.add_css_class("pill")
+        btn_big_open.set_size_request(280, 50)
+        btn_big_open.connect("clicked", self._on_choose_iso)
+        btn_box.append(btn_big_open)
 
-    def _page_visual(self):
-        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+        # Detect any already-unpacked workspace in /var/tmp/isoforge-*
+        existing = sorted([d.parent for d in Path("/var/tmp").glob("isoforge-*/rootfs/usr")])
+        if existing:
+            ws_dir = existing[0].parent
+            btn_resume = Gtk.Button(label=f"Resume Unpacked Workspace ({ws_dir.name})")
+            btn_resume.add_css_class("pill")
+            btn_resume.set_size_request(280, 44)
+            btn_resume.connect("clicked", lambda *_: self._resume_workspace(ws_dir.name.removeprefix("isoforge-")))
+            btn_box.append(btn_resume)
 
-        grp = Adw.PreferencesGroup(
-            title="Desktop Environment &amp; Appearance",
-            description="Configure default themes, icons, cursors, and fonts directly inside the guest rootfs (works across GNOME, Cinnamon, XFCE, MATE, and KDE)."
-        )
+        btn_proj = Gtk.Button(label="Load Saved .isoforge Project")
+        btn_proj.add_css_class("flat")
+        btn_proj.connect("clicked", self._on_load_project)
+        btn_box.append(btn_proj)
+        return status_page
 
-        scan_row = Adw.ActionRow(
-            title="Scan Extracted Rootfs Assets",
-            subtitle="Populate dropdowns from /usr/share/themes, /usr/share/icons, and /usr/share/backgrounds"
-        )
-        scan_btn = Gtk.Button(label="Scan Rootfs", valign=Gtk.Align.CENTER)
-        scan_btn.connect("clicked", self._on_scan_visual_assets)
-        scan_row.add_suffix(scan_btn)
-        grp.add(scan_row)
+    def _enter_studio_mode(self, subtitle: str):
+        self.main_stack.set_visible_child_name("studio")
+        self._header.set_title_widget(self.view_switcher)
+        self.view_switcher.set_visible(True)
+        self.btn_change_iso.set_visible(True)
+        self.btn_save.set_visible(True)
+        self.btn_build.set_visible(True)
+        self.btn_chroot.set_visible(True)
+        self.btn_qemu.set_visible(True)
+        self.btn_qemu.set_sensitive(os.path.isfile(self.output_iso))
+        self.lbl_bottom_status.set_text(subtitle)
 
-        self.vis_scheme_combo = Adw.ComboRow(title="Color Scheme")
-        self.vis_scheme_combo.set_model(Gtk.StringList.new(["prefer-dark", "default", "prefer-light"]))
-        grp.add(self.vis_scheme_combo)
+    def _build_desktop_studio_tab(self) -> Gtk.Widget:
+        paned = Gtk.Paned(orientation=Gtk.Orientation.HORIZONTAL, position=840)
+        stage_wrap = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10, margin_top=20, margin_bottom=20, margin_start=20, margin_end=20, valign=Gtk.Align.CENTER, halign=Gtk.Align.CENTER)
+        paned.set_start_child(stage_wrap)
 
-        self.vis_gtk_combo = Adw.ComboRow(title="GTK / Cinnamon Theme")
-        self.vis_gtk_combo.set_model(Gtk.StringList.new(["(Keep Default)"]))
-        grp.add(self.vis_gtk_combo)
+        hint = Gtk.Label(label="Live Desktop Preview — Click the wallpaper or menu icon (or drop an image onto the canvas)")
+        hint.add_css_class("dim-label")
+        stage_wrap.append(hint)
 
-        self.vis_icon_combo = Adw.ComboRow(title="Icon Theme")
-        self.vis_icon_combo.set_model(Gtk.StringList.new(["(Keep Default)"]))
-        grp.add(self.vis_icon_combo)
+        aspect = Gtk.AspectFrame(ratio=16 / 9, obey_child=False, width_request=760, height_request=428)
+        stage_wrap.append(aspect)
+        self.desktop_overlay = Gtk.Overlay()
+        self.desktop_overlay.add_css_class("desktop-stage")
+        aspect.set_child(self.desktop_overlay)
 
-        self.vis_cursor_combo = Adw.ComboRow(title="Cursor Theme")
-        self.vis_cursor_combo.set_model(Gtk.StringList.new(["(Keep Default)"]))
-        grp.add(self.vis_cursor_combo)
+        drop_target = Gtk.DropTarget.new(Gio.File, Gdk.DragAction.COPY)
+        drop_target.connect("drop", self._on_canvas_image_drop)
+        self.desktop_overlay.add_controller(drop_target)
 
-        self.vis_wall_combo = Adw.ComboRow(title="Built-in Guest Wallpaper")
-        self.vis_wall_combo.set_model(Gtk.StringList.new(["(Keep Default)"]))
-        grp.add(self.vis_wall_combo)
+        self.wallpaper_picture = Gtk.Picture(content_fit=Gtk.ContentFit.COVER, can_shrink=True)
+        click_wall = Gtk.GestureClick()
+        click_wall.connect("released", lambda *_: self._pick_file_for("wallpaper_path", "Choose Desktop Wallpaper", ["*.png", "*.jpg", "*.jpeg", "*.webp"]))
+        self.wallpaper_picture.add_controller(click_wall)
+        self.desktop_overlay.set_child(self.wallpaper_picture)
 
-        self.vis_font_entry = Adw.EntryRow(title="Default System Font (e.g. Ubuntu 11 or Noto Sans 10)")
-        grp.add(self.vis_font_entry)
+        self.preview_window = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, width_request=420, height_request=240, halign=Gtk.Align.CENTER, valign=Gtk.Align.CENTER)
+        self.preview_window.add_css_class("sim-window")
+        win_header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        win_header.add_css_class("sim-win-header")
+        self.lbl_sim_win_title = Gtk.Label(label="Welcome to ScaraLinux", hexpand=True, xalign=0)
+        win_header.append(self.lbl_sim_win_title)
+        for cls in ("sim-dot-min", "sim-dot-max", "sim-dot-close"):
+            d = Gtk.Box(width_request=12, height_request=12)
+            d.add_css_class(cls)
+            win_header.append(d)
+        self.preview_window.append(win_header)
 
-        apply_row = Adw.ActionRow(
-            title="Write Desktop Defaults to Rootfs",
-            subtitle="Compiles dconf system database and XFCE xsettings.xml for all new &amp; live users"
-        )
-        apply_btn = Gtk.Button(label="Apply Desktop Config", valign=Gtk.Align.CENTER)
-        apply_btn.add_css_class("suggested-action")
-        apply_btn.connect("clicked", self._on_apply_visual_config)
-        apply_row.add_suffix(apply_btn)
-        grp.add(apply_row)
-        box.append(grp)
+        win_body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10, margin_top=18, margin_bottom=18, margin_start=18, margin_end=18, vexpand=True)
+        win_body.append(Gtk.Label(label="Theme, colors, wallpaper, and menu branding update live.\nClick any element on the canvas or adjust options on the right.", wrap=True, xalign=0))
+        btn_sample = Gtk.Button(label="Primary Accent Button", halign=Gtk.Align.START)
+        btn_sample.add_css_class("sim-accent-btn")
+        win_body.append(btn_sample)
+        self.preview_window.append(win_body)
+        self.desktop_overlay.add_overlay(self.preview_window)
 
-        adv_grp = Adw.PreferencesGroup(
-            title="Advanced: Raw Container Settings (Experimental)",
-            description="Launches the guest DE settings binary inside systemd-nspawn. May lack window borders on X11-only tools."
-        )
-        raw_row = Adw.ActionRow(title="Launch Container Settings Binary")
-        raw_btn = Gtk.Button(label="Open Raw Editor", valign=Gtk.Align.CENTER)
-        raw_btn.connect("clicked", self._on_launch_raw_editor)
-        raw_row.add_suffix(raw_btn)
-        adv_grp.add(raw_row)
-        box.append(adv_grp)
+        self.sim_panel = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10, valign=Gtk.Align.END, halign=Gtk.Align.FILL)
+        self.sim_panel.add_css_class("sim-panel")
+        self.btn_panel_menu = Gtk.Button(tooltip_text="Click to change Panel Menu Logo")
+        self.btn_panel_menu.add_css_class("flat")
+        self.btn_panel_menu.connect("clicked", lambda *_: self._pick_file_for("menu_icon_path", "Choose Panel Menu Icon", ["*.png", "*.svg"]))
+        mbox = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self.img_panel_logo = Gtk.Image(pixel_size=22)
+        self.lbl_panel_name = Gtk.Label(label="ScaraLinux")
+        mbox.append(self.img_panel_logo)
+        mbox.append(self.lbl_panel_name)
+        self.btn_panel_menu.set_child(mbox)
+        self.sim_panel.append(self.btn_panel_menu)
+        self.sim_panel.append(Gtk.Box(hexpand=True))
+        self.sim_panel.append(Gtk.Label(label="18:36", margin_end=10))
+        self.desktop_overlay.add_overlay(self.sim_panel)
+
+        insp_scroll = Gtk.ScrolledWindow()
+        paned.set_end_child(insp_scroll)
+        insp_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14, margin_top=16, margin_bottom=16, margin_start=16, margin_end=16)
+        insp_scroll.set_child(insp_box)
+
+        wgroup = Adw.PreferencesGroup(title="Wallpaper &amp; Panel Logo")
+        insp_box.append(wgroup)
+        r_wall = Adw.ActionRow(title="Desktop Wallpaper", subtitle="Click to browse custom image")
+        b_wall = Gtk.Button(icon_name="insert-image-symbolic", valign=Gtk.Align.CENTER)
+        b_wall.connect("clicked", lambda *_: self._pick_file_for("wallpaper_path", "Choose Desktop Wallpaper", ["*.png", "*.jpg", "*.jpeg", "*.webp"]))
+        r_wall.add_suffix(b_wall)
+        wgroup.add(r_wall)
+
+        self.wall_flow = Gtk.FlowBox(max_children_per_line=3, selection_mode=Gtk.SelectionMode.SINGLE)
+        self.wall_flow.set_row_spacing(6)
+        self.wall_flow.set_column_spacing(6)
+        self.wall_flow.connect("child-activated", self._on_wall_thumb_selected)
+        wgroup.add(self.wall_flow)
+
+        r_logo = Adw.ActionRow(title="Panel Menu Icon", subtitle="Shown in taskbar &amp; app launcher")
+        b_logo = Gtk.Button(icon_name="emblem-system-symbolic", valign=Gtk.Align.CENTER)
+        b_logo.connect("clicked", lambda *_: self._pick_file_for("menu_icon_path", "Choose Panel Menu Icon", ["*.png", "*.svg"]))
+        r_logo.add_suffix(b_logo)
+        wgroup.add(r_logo)
+
+        tgroup = Adw.PreferencesGroup(title="Theme &amp; Login Banner")
+        insp_box.append(tgroup)
+        self.theme_model = Gtk.StringList.new(["Mint-Y-Dark", "Mint-Y", "Adwaita-dark", "Adwaita"])
+        self.row_gtk_theme = Adw.ComboRow(title="GTK / Cinnamon Theme", model=self.theme_model)
+        self.row_gtk_theme.connect("notify::selected", self._on_theme_changed)
+        tgroup.add(self.row_gtk_theme)
+
+        self.icon_model = Gtk.StringList.new(["Mint-Y", "Papirus", "Adwaita", "Yaru"])
+        self.row_icon_theme = Adw.ComboRow(title="Icon Pack", model=self.icon_model)
+        tgroup.add(self.row_icon_theme)
+
+        self.row_panel_pos = Adw.ComboRow(title="Taskbar Position", model=Gtk.StringList.new(["Bottom Panel", "Top Panel"]))
+        self.row_panel_pos.connect("notify::selected", self._on_panel_pos_changed)
+        tgroup.add(self.row_panel_pos)
+
+        self.entry_gdm_banner = Adw.EntryRow(title="Login Screen Banner Text")
+        self.entry_gdm_banner.set_text(self.state["gdm_banner_text"])
+        tgroup.add(self.entry_gdm_banner)
+
+        btn_nested = Gtk.Button(label="Open Live Guest Desktop Editor (Nested)")
+        btn_nested.connect("clicked", self._on_launch_visual_editor)
+        insp_box.append(btn_nested)
+        return paned
+
+    def _build_boot_studio_tab(self) -> Gtk.Widget:
+        box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=20, margin_top=20, margin_bottom=20, margin_start=20, margin_end=20)
+        previews = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=16, hexpand=True)
+        box.append(previews)
+
+        h1 = Gtk.Label(label="GRUB Bootloader Menu Preview", xalign=0)
+        h1.add_css_class("heading")
+        previews.append(h1)
+
+        gframe = Gtk.AspectFrame(ratio=16 / 9, obey_child=False, width_request=620, height_request=260)
+        previews.append(gframe)
+        goverlay = Gtk.Overlay()
+        goverlay.add_css_class("grub-stage")
+        gframe.set_child(goverlay)
+        self.grub_bg_pic = Gtk.Picture(content_fit=Gtk.ContentFit.COVER)
+        goverlay.set_child(self.grub_bg_pic)
+
+        gmenu = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6, margin_top=24, margin_bottom=24, margin_start=24, margin_end=24, valign=Gtk.Align.CENTER)
+        self.lbl_grub_header = Gtk.Label(label="GNU GRUB  —  ScaraLinux 1.0", xalign=0)
+        self.lbl_grub_header.add_css_class("grub-title")
+        gmenu.append(self.lbl_grub_header)
+        self.lbl_grub_entry1 = Gtk.Label(label="▸ Start ScaraLinux (Live Session)", xalign=0)
+        self.lbl_grub_entry1.add_css_class("grub-selected")
+        gmenu.append(self.lbl_grub_entry1)
+        g2 = Gtk.Label(label="  Start in Compatibility Mode (nomodeset)", xalign=0)
+        g2.add_css_class("grub-item")
+        gmenu.append(g2)
+        goverlay.add_overlay(gmenu)
+
+        h2 = Gtk.Label(label="Plymouth Boot Splash Preview", xalign=0)
+        h2.add_css_class("heading")
+        previews.append(h2)
+        ply = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12, width_request=620, height_request=200, valign=Gtk.Align.CENTER, halign=Gtk.Align.FILL)
+        ply.add_css_class("plymouth-stage")
+        previews.append(ply)
+        self.img_plymouth_logo = Gtk.Image(pixel_size=72, margin_top=36)
+        ply.append(self.img_plymouth_logo)
+        self.lbl_plymouth_name = Gtk.Label(label="ScaraLinux")
+        self.lbl_plymouth_name.add_css_class("plymouth-label")
+        ply.append(self.lbl_plymouth_name)
+
+        ctrl = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14, width_request=340)
+        box.append(ctrl)
+        ggroup = Adw.PreferencesGroup(title="Boot &amp; Splash Branding")
+        ctrl.append(ggroup)
+        for key, title, sub, pats in [
+            ("grub_bg_path", "GRUB Background Image", "PNG/JPG 1920x1080", ["*.png", "*.jpg", "*.jpeg"]),
+            ("plymouth_logo_path", "Plymouth Boot Logo", "Centered spinner/watermark PNG", ["*.png"]),
+        ]:
+            row = Adw.ActionRow(title=title, subtitle=sub)
+            btn = Gtk.Button(icon_name="insert-image-symbolic", valign=Gtk.Align.CENTER)
+            btn.connect("clicked", lambda *_, k=key, t=title, pt=pats: self._pick_file_for(k, t, pt))
+            row.add_suffix(btn)
+            ggroup.add(row)
+
+        self.row_timeout = Adw.SpinRow.new_with_range(0, 30, 1)
+        self.row_timeout.set_title("GRUB Timeout (seconds)")
+        self.row_timeout.set_value(5)
+        ggroup.add(self.row_timeout)
         return box
 
-    def _combo_get_value(self, combo, ignore_default=True) -> str:
-        item = combo.get_selected_item()
-        val = item.get_string() if item else ""
-        if ignore_default and val == "(Keep Default)":
-            return ""
-        return val
-
-    def _combo_set_value(self, combo, target: str):
-        model = combo.get_model()
-        if not model:
-            return
-        if not target:
-            combo.set_selected(0)
-            return
-        for idx in range(model.get_n_items()):
-            if model.get_string(idx) == target:
-                combo.set_selected(idx)
-                return
-        # If saved item isn't in model yet, append it so the selection is preserved
-        items = [model.get_string(i) for i in range(model.get_n_items())]
-        items.append(target)
-        combo.set_model(Gtk.StringList.new(items))
-        combo.set_selected(len(items) - 1)
-
-    def _auto_scan_visual_assets(self, silent: bool = True):
-        if not hasattr(self, "vis_gtk_combo") or not (self.ws.rootfs / "bin/bash").exists():
-            return
-        cur_gtk = self._combo_get_value(self.vis_gtk_combo)
-        cur_icon = self._combo_get_value(self.vis_icon_combo)
-        cur_cursor = self._combo_get_value(self.vis_cursor_combo)
-        cur_wall = self._combo_get_value(self.vis_wall_combo)
-
-        assets = self.nspawn.scan_rootfs_assets()
-        self.vis_gtk_combo.set_model(Gtk.StringList.new(["(Keep Default)"] + assets["gtk_themes"]))
-        self.vis_icon_combo.set_model(Gtk.StringList.new(["(Keep Default)"] + assets["icon_themes"]))
-        self.vis_cursor_combo.set_model(Gtk.StringList.new(["(Keep Default)"] + assets["cursor_themes"]))
-        self.vis_wall_combo.set_model(Gtk.StringList.new(["(Keep Default)"] + assets["wallpapers"]))
-
-        self._combo_set_value(self.vis_gtk_combo, cur_gtk)
-        self._combo_set_value(self.vis_icon_combo, cur_icon)
-        self._combo_set_value(self.vis_cursor_combo, cur_cursor)
-        self._combo_set_value(self.vis_wall_combo, cur_wall)
-
-        if not silent:
-            self.set_progress(
-                1.0,
-                f"Found {len(assets['gtk_themes'])} themes, {len(assets['icon_themes'])} icon packs, {len(assets['wallpapers'])} wallpapers."
-            )
-
-    def _on_scan_visual_assets(self, *_args):
-        self._auto_scan_visual_assets(silent=False)
-
-    def _on_launch_raw_editor(self, *_args):
-        self.halt_btn.set_sensitive(True)
-
-        def worker():
-            try:
-                self.nspawn.launch_visual_editor(self.set_progress, self.log_line)
-            finally:
-                GLib.idle_add(self.halt_btn.set_sensitive, False)
-
-        threading.Thread(target=worker, daemon=True).start()
-
-    def _on_apply_visual_config(self, *_args):
-        def _pick(combo):
-            item = combo.get_selected_item()
-            val = item.get_string() if item else ""
-            return "" if val == "(Keep Default)" else val
-
-        scheme_item = self.vis_scheme_combo.get_selected_item()
-        cfg = {
-            "color_scheme": scheme_item.get_string() if scheme_item else "prefer-dark",
-            "gtk_theme": _pick(self.vis_gtk_combo),
-            "icon_theme": _pick(self.vis_icon_combo),
-            "cursor_theme": _pick(self.vis_cursor_combo),
-            "wallpaper": _pick(self.vis_wall_combo),
-            "font_name": self.vis_font_entry.get_text().strip(),
-        }
-        self.halt_btn.set_sensitive(True)
-
-        def worker():
-            try:
-                self.nspawn.apply_visual_config(cfg, self.set_progress, self.log_line)
-            finally:
-                GLib.idle_add(self.halt_btn.set_sensitive, False)
-
-        threading.Thread(target=worker, daemon=True).start()
-    def _page_themes(self):
-        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=20)
-        self.de_wallpaper_path = ""
-        self.de_gtk_archive_path = ""
-        self.de_icon_archive_path = ""
-
-        de_grp = Adw.PreferencesGroup(
-            vexpand=False,
-            title="Desktop Environment, Wallpapers &amp; Themes",
-            description="Bake custom wallpapers, GTK/Icon theme archives, and GDM login banners directly into the target ISO."
-        )
-
-        r_wall = Adw.ActionRow(
-            title="Default Desktop &amp; Lock Screen Wallpaper",
-            subtitle="PNG or JPEG image baked into /usr/share/backgrounds/isoforge/"
-        )
-        b_wall = Gtk.Button(label="Choose Wallpaper", valign=Gtk.Align.CENTER)
-        b_wall.connect("clicked", lambda _: self._pick_file_generic(
-            "Select Default Wallpaper", ["image/png", "image/jpeg"], "Images (PNG/JPG)", "de_wallpaper_path", r_wall
-        ))
-        r_wall.add_suffix(b_wall)
-        de_grp.add(r_wall)
-
-        r_gtk = Adw.ActionRow(
-            title="Install Custom GTK Theme Archive (.tar.xz / .tar.gz)",
-            subtitle="Extracts theme folder into /usr/share/themes/"
-        )
-        b_gtk = Gtk.Button(label="Choose Archive", valign=Gtk.Align.CENTER)
-        b_gtk.connect("clicked", lambda _: self._pick_file_generic(
-            "Select GTK Theme Archive",
-            ["application/x-xz-compressed-tar", "application/x-compressed-tar", "application/gzip", "application/x-tar"],
-            "Theme Archives (.tar.xz, .tar.gz)", "de_gtk_archive_path", r_gtk
-        ))
-        r_gtk.add_suffix(b_gtk)
-        de_grp.add(r_gtk)
-
-        self.gtk_theme_entry = Adw.EntryRow(title="Active GTK Theme Name (Optional, e.g. Adwaita-dark)")
-        de_grp.add(self.gtk_theme_entry)
-
-        r_icon = Adw.ActionRow(
-            title="Install Custom Icon Pack Archive (.tar.xz / .tar.gz)",
-            subtitle="Extracts icon set into /usr/share/icons/"
-        )
-        b_icon = Gtk.Button(label="Choose Archive", valign=Gtk.Align.CENTER)
-        b_icon.connect("clicked", lambda _: self._pick_file_generic(
-            "Select Icon Pack Archive",
-            ["application/x-xz-compressed-tar", "application/x-compressed-tar", "application/gzip", "application/x-tar"],
-            "Icon Archives (.tar.xz, .tar.gz)", "de_icon_archive_path", r_icon
-        ))
-        r_icon.add_suffix(b_icon)
-        de_grp.add(r_icon)
-
-        self.icon_theme_entry = Adw.EntryRow(title="Active Icon Theme Name (Optional, e.g. Papirus-Dark)")
-        de_grp.add(self.icon_theme_entry)
-
-        self.gdm_banner_entry = Adw.EntryRow(title="GDM Login Screen Welcome Banner (Optional)")
-        de_grp.add(self.gdm_banner_entry)
-
-        r_apply_de = Adw.ActionRow(
-            title="Apply Desktop &amp; Theme Customizations",
-            subtitle="Compiles system dconf defaults and installs selected wallpapers/themes"
-        )
-        b_apply_de = Gtk.Button(label="Apply DE & Themes", valign=Gtk.Align.CENTER)
-        b_apply_de.add_css_class("amber-action")
-        b_apply_de.add_css_class("suggested-action")
-        b_apply_de.connect("clicked", lambda _: self.run_bg(
-            self.nspawn.apply_desktop_customization,
-            self.de_wallpaper_path,
-            self.de_gtk_archive_path,
-            self.de_icon_archive_path,
-            self.gtk_theme_entry.get_text(),
-            self.icon_theme_entry.get_text(),
-            self.gdm_banner_entry.get_text(),
-        ))
-        r_apply_de.add_suffix(b_apply_de)
-        de_grp.add(r_apply_de)
-        box.append(de_grp)
-
-        return self._wrap_step(box, next_step_idx=3, next_label="Next: Step 4 (Apps and Tweaks) →")
-
-    def _page_packages(self):
-        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=20)
-        grp = Adw.PreferencesGroup(
-            title="Modify Pre-Installed Software",
-            description="All package changes run inside an isolated systemd-nspawn container and never affect your host OS."
-        )
-        r1 = Adw.ActionRow(
-            title="Remove Extra Media and Game Packages",
-            subtitle="Purges rygel, aisleriot, and default GNOME mini-games to shrink ISO size"
-        )
-        b1 = Gtk.Button(label="Apply Debloat", valign=Gtk.Align.CENTER)
-        b1.connect("clicked", lambda _: self.run_bg(
-            self.nspawn.run_commands, "Debloating packages",
-            ["apt-get purge -y rygel aisleriot gnome-mahjongg gnome-mines gnome-sudoku || true", "apt-get autoremove -y"]
-        ))
-        r1.add_suffix(b1)
-        grp.add(r1)
-
-        r2 = Adw.ActionRow(
-            title="Bundle Pro Audio and Laptop Power Tools",
-            subtitle="Installs Ardour, PipeWire-JACK, and TLP battery optimization into the ISO"
-        )
-        b2 = Gtk.Button(label="Install Stack", valign=Gtk.Align.CENTER)
-        b2.add_css_class("suggested-action")
-        b2.connect("clicked", lambda _: self.run_bg(
-            self.nspawn.run_commands, "Installing Ardour, PipeWire-JACK, and TLP",
-            ["apt-get update && apt-get install -y ardour pipewire-jack tlp tlp-rdw"]
-        ))
-        r2.add_suffix(b2)
-        grp.add(r2)
-        box.append(grp)
-
-        c_grp = Adw.PreferencesGroup(title="Run Custom Terminal Command in Target OS")
-        self.cmd_entry = Adw.EntryRow(title="e.g., apt-get install -y htop fastfetch")
-        b_cmd = Gtk.Button(label="Execute", valign=Gtk.Align.CENTER)
-        b_cmd.add_css_class("suggested-action")
-        b_cmd.connect("clicked", self.on_custom_cmd)
-        self.cmd_entry.add_suffix(b_cmd)
-        c_grp.add(self.cmd_entry)
-        box.append(c_grp)
-
-        return self._wrap_step(box, next_step_idx=4, next_label="Next: Step 5 (Boot, Splash & GRUB) →")
-
-    def _page_boot(self):
-        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=20)
-        self.grub_bg_path = ""
-        self.plymouth_logo_path = ""
-
-        brand_grp = Adw.PreferencesGroup(
-            vexpand=False,
-            title="OS Identity, GRUB2 Menu &amp; Plymouth Boot Splash",
-            description="Rebrand os-release, customize GRUB2 boot menu wallpaper/labels, and set the Plymouth startup splash logo."
-        )
-
-        self.brand_name_entry = Adw.EntryRow(title="Distribution Name")
-        self.brand_name_entry.set_text("ScaraLinux")
-        brand_grp.add(self.brand_name_entry)
-
-        self.brand_ver_entry = Adw.EntryRow(title="Release Version")
-        self.brand_ver_entry.set_text("26.04 LTS")
-        brand_grp.add(self.brand_ver_entry)
-
-        self.brand_host_entry = Adw.EntryRow(title="Live Session Hostname")
-        self.brand_host_entry.set_text("scaralinux")
-        brand_grp.add(self.brand_host_entry)
-
-        self.grub_timeout_spin = Adw.SpinRow.new_with_range(0, 60, 1)
-        self.grub_timeout_spin.set_title("GRUB Boot Menu Timeout (Seconds)")
-        self.grub_timeout_spin.set_value(5)
-        brand_grp.add(self.grub_timeout_spin)
-
-        r_grub_bg = Adw.ActionRow(
-            title="GRUB2 Boot Menu Background Image",
-            subtitle="PNG or JPEG wallpaper shown behind the ISO GRUB2 boot menu"
-        )
-        b_grub_bg = Gtk.Button(label="Choose GRUB Image", valign=Gtk.Align.CENTER)
-        b_grub_bg.connect("clicked", lambda _: self._pick_file_generic(
-            "Select GRUB2 Boot Background", ["image/png", "image/jpeg"], "Images (PNG/JPG)", "grub_bg_path", r_grub_bg
-        ))
-        r_grub_bg.add_suffix(b_grub_bg)
-        brand_grp.add(r_grub_bg)
-
-        r_ply_logo = Adw.ActionRow(
-            title="Plymouth Boot Splash &amp; Login Screen Logo",
-            subtitle="Transparent PNG logo shown during boot splash &amp; on GDM login"
-        )
-        b_ply_logo = Gtk.Button(label="Choose Splash Logo", valign=Gtk.Align.CENTER)
-        b_ply_logo.connect("clicked", lambda _: self._pick_file_generic(
-            "Select Plymouth Splash Logo (PNG)", ["image/png"], "PNG Images", "plymouth_logo_path", r_ply_logo
-        ))
-        r_ply_logo.add_suffix(b_ply_logo)
-        brand_grp.add(r_ply_logo)
-
-        r_apply_brand = Adw.ActionRow(
-            title="Apply Boot, Splash &amp; GRUB Branding",
-            subtitle="Updates os-release, GRUB2 config, and rebuilds initrd with Plymouth logo"
-        )
-        b_apply_brand = Gtk.Button(label="Apply Boot & Splash", valign=Gtk.Align.CENTER)
-        b_apply_brand.add_css_class("amber-action")
-        b_apply_brand.add_css_class("suggested-action")
-        b_apply_brand.connect("clicked", lambda _: self.run_bg(
-            self.nspawn.apply_branding,
-            self.brand_name_entry.get_text(),
-            self.brand_ver_entry.get_text(),
-            self.brand_host_entry.get_text(),
-            int(self.grub_timeout_spin.get_value()),
-            self.grub_bg_path,
-            self.plymouth_logo_path,
-        ))
-        r_apply_brand.add_suffix(b_apply_brand)
-        brand_grp.add(r_apply_brand)
-        box.append(brand_grp)
-
-        grp = Adw.PreferencesGroup(
-            title="Kernel Boot Flags &amp; Initramfs",
-            description="Toggle verbose kernel boot output or manually rebuild initramfs."
-        )
-        r1 = Adw.ActionRow(
-            title="Enable Verbose Startup Logs",
-            subtitle="Removes 'quiet splash' in /etc/default/grub so kernel boot logs appear"
-        )
-        b1 = Gtk.Button(label="Set Verbose", valign=Gtk.Align.CENTER)
-        b1.connect("clicked", lambda _: self.run_bg(
-            self.nspawn.run_commands, "Enabling verbose GRUB boot",
-            ["sed -i 's/quiet splash//g' /etc/default/grub || true", "update-grub || true"]
-        ))
-        r1.add_suffix(b1)
-        grp.add(r1)
-
-        r2 = Adw.ActionRow(
-            title="Rebuild Initramfs",
-            subtitle="Updates boot ramdisk images (update-initramfs -u -k all)"
-        )
-        b2 = Gtk.Button(label="Rebuild Now", valign=Gtk.Align.CENTER)
-        b2.connect("clicked", lambda _: self.run_bg(
-            self.nspawn.run_commands, "Rebuilding initramfs", ["update-initramfs -u -k all"]
-        ))
-        r2.add_suffix(b2)
-        grp.add(r2)
-
-        box.append(grp)
-        return self._wrap_step(box, next_step_idx=5, next_label="Next: Step 6 (Test and Export) →")
-
-    def _page_build(self):
-        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=20)
-
-        b_grp = Adw.PreferencesGroup(
-            title="1. Export Final Bootable ISO",
-            description="Package your customized ScaraLinux rootfs into a hybrid UEFI/BIOS .iso image."
-        )
-        self.comp_combo = Adw.ComboRow(title="Compression Speed vs Size")
-        self.comp_combo.set_model(Gtk.StringList.new(["zstd (Fastest build and live boot)", "xz (Smallest ISO file size)"]))
-        b_grp.add(self.comp_combo)
-
-        r_build = Adw.ActionRow(
-            title="Create Final Custom ISO",
-            subtitle="Exports bootable image to ~/IsoForge-Custom.iso"
-        )
-        b_build = Gtk.Button(label="Build Final ISO", valign=Gtk.Align.CENTER)
-        b_build.add_css_class("suggested-action")
-        b_build.connect("clicked", self.on_build_iso)
-        r_build.add_suffix(b_build)
-        b_grp.add(r_build)
-        box.append(b_grp)
-
-        t_grp = Adw.PreferencesGroup(
-            title="2. Test Built ISO in QEMU KVM",
-            description="Boot your exported ~/IsoForge-Custom.iso in a virtual machine to verify the desktop and installer."
-        )
-        self.ram_spin = Adw.SpinRow.new_with_range(2048, 32768, 1024)
-        self.ram_spin.set_title("Virtual RAM (MB)")
-        self.ram_spin.set_value(4096)
-        t_grp.add(self.ram_spin)
-
-        self.cpu_spin = Adw.SpinRow.new_with_range(1, 16, 1)
-        self.cpu_spin.set_title("Virtual CPU Cores")
-        self.cpu_spin.set_value(4)
-        t_grp.add(self.cpu_spin)
-
-        r_qemu = Adw.ActionRow(
-            title="Boot ~/IsoForge-Custom.iso in QEMU",
-            subtitle="Tests the real hybrid CD-ROM boot, wallpaper, and GNOME Tweaks"
-        )
-        b_qemu = Gtk.Button(label="Test ISO in QEMU", valign=Gtk.Align.CENTER)
-        b_qemu.add_css_class("amber-action")
-        b_qemu.add_css_class("suggested-action")
-        b_qemu.connect("clicked", lambda _: self.run_bg(
-            self.qemu.launch, int(self.ram_spin.get_value()), int(self.cpu_spin.get_value())
-        ))
-        r_qemu.add_suffix(b_qemu)
-        t_grp.add(r_qemu)
-        box.append(t_grp)
-
-        c_grp = Adw.PreferencesGroup(
-            title="3. Workspace and Cache Cleanup",
-            description="Wipe unpacked rootfs, staging files, and leftover mounts in /var/tmp/isoforge-* (keeps ~/IsoForge-Custom.iso)."
-        )
-        self.r_clean = Adw.ActionRow(
-            title="Flush Temporary Workspace Files",
-            subtitle=f"Current temporary disk usage: {self.ws.get_disk_usage()}"
-        )
-        b_refresh = Gtk.Button(icon_name="view-refresh-symbolic", valign=Gtk.Align.CENTER, tooltip_text="Refresh size")
-        b_refresh.connect("clicked", lambda _b: self.r_clean.set_subtitle(f"Current temporary disk usage: {self.ws.get_disk_usage()}"))
-
-        b_clean = Gtk.Button(label="Flush Temporary Files", valign=Gtk.Align.CENTER)
-        b_clean.add_css_class("destructive-action")
-        b_clean.connect("clicked", self.on_flush_workspace)
-
-        self.r_clean.add_suffix(b_refresh)
-        self.r_clean.add_suffix(b_clean)
-        c_grp.add(self.r_clean)
-        box.append(c_grp)
-
-        return self._wrap_step(box)
-
-    def on_flush_workspace(self, _btn):
-        self.qemu.stop()
-        self.halt_btn.set_sensitive(True)
-
-        def worker():
-            try:
-                self.ws.cleanup(self.set_progress, self.log_line)
-            finally:
-                GLib.idle_add(self.halt_btn.set_sensitive, False)
-                GLib.idle_add(self.r_clean.set_subtitle, f"Current temporary disk usage: {self.ws.get_disk_usage()}")
-                GLib.idle_add(self.refresh_workspace_status)
-
-        threading.Thread(target=worker, daemon=True).start()
-
-    def toggle_fullscreen(self, _btn):
-        if self.is_fullscreen:
-            self.unfullscreen()
-            self.fs_btn.set_icon_name("view-fullscreen-symbolic")
-        else:
-            self.fullscreen()
-            self.fs_btn.set_icon_name("view-restore-symbolic")
-        self.is_fullscreen = not self.is_fullscreen
-
-    def set_progress(self, frac, text: str):
-        def _ui():
-            self.status_lbl.set_text(text)
-            if frac is None:
-                self.pbar.pulse()
-                self.pbar.set_text("Working…")
-            else:
-                self.pbar.set_fraction(max(0.0, min(1.0, frac)))
-                self.pbar.set_text(f"{int(frac * 100)}%")
-        GLib.idle_add(_ui)
-
-    def log_line(self, text: str):
-        GLib.idle_add(lambda: self.log_buf.insert(self.log_buf.get_end_iter(), text + "\n"))
-
-    def run_bg(self, fn, *args):
-        self.halt_btn.set_sensitive(True)
-
-        def _worker():
-            try:
-                fn(*args, self.set_progress, self.log_line)
-            finally:
-                GLib.idle_add(self.halt_btn.set_sensitive, False)
-                GLib.idle_add(self.refresh_workspace_status)
-
-        threading.Thread(target=_worker, daemon=True).start()
-
-    def on_halt(self, _btn):
-        self.halt_btn.set_sensitive(False)
-        threading.Thread(target=lambda: (self.qemu.stop(), self.ws.stop_active(self.set_progress)), daemon=True).start()
-
-    def on_pick_iso(self, _btn):
-        dlg = Gtk.FileDialog(title="Select Base Zorin/Ubuntu ISO")
-
-        def _done(d, r):
-            try:
-                f = d.open_finish(r)
-                if f:
-                    self.base_iso_path = f.get_path()
-                    self.run_bg(self.ws.extract_iso, self.base_iso_path)
-            except Exception:
-                pass
-
-        dlg.open(self, None, _done)
-
-    def on_pick_wallpaper(self, _btn):
-        dlg = Gtk.FileDialog(title="Select Default Wallpaper")
-
-        def _done(d, r):
-            try:
-                f = d.open_finish(r)
-                if not f:
-                    return
-                src = f.get_path()
-                if not src or not os.path.isfile(src):
-                    self.set_progress(0.0, f"Error: Wallpaper file not found: {src}")
-                    return
-                if not (self.ws.rootfs / "bin/bash").exists():
-                    self.set_progress(0.0, "Error: Extract a base ISO first.")
-                    return
-                ext = os.path.splitext(src)[1].lower() or ".png"
-                staged_rel = f"/usr/share/backgrounds/isoforge/default-wallpaper{ext}"
-                host_dest = self.ws.rootfs / staged_rel.lstrip("/")
-                host_dest.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(src, host_dest)
-                cmds = [
-                    "mkdir -p /etc/dconf/profile /etc/dconf/db/local.d",
-                    "printf 'user-db:user\nsystem-db:local\n' > /etc/dconf/profile/user",
-                    f"printf '[org/gnome/desktop/background]\npicture-uri=\\'file://{staged_rel}\\'\npicture-uri-dark=\\'file://{staged_rel}\\'\npicture-options=\\'zoom\\'\n' > /etc/dconf/db/local.d/01-isoforge",
-                    "dconf update"
-                ]
-                self.run_bg(self.nspawn.run_commands, f"Applying default wallpaper ({os.path.basename(src)})", cmds)
-            except Exception:
-                pass
-
-        dlg.open(self, None, _done)
-
-    def on_custom_cmd(self, _btn):
-        cmd = self.cmd_entry.get_text().strip()
-        if cmd:
-            self.run_bg(self.nspawn.run_commands, f"Custom command: {cmd}", [cmd])
-
-    def on_build_iso(self, _btn):
-        comp = "zstd" if self.comp_combo.get_selected() == 0 else "xz"
-        self.run_bg(self.ws.build_iso, os.path.expanduser("~/IsoForge-Custom.iso"), comp)
-
-
-
-    def _setup_file_menu(self, headerbar):
-        menu = Gio.Menu()
-        menu.append("New Project", "win.new-project")
-        menu.append("Open Project…", "win.open-project")
-        menu.append("Save Project", "win.save-project")
-        menu.append("Save Project As…", "win.save-project-as")
-
-        file_btn = Gtk.MenuButton(label="File", menu_model=menu)
-        headerbar.pack_start(file_btn)
-
-        for name, cb in [
-            ("new-project", self.on_new_project),
-            ("open-project", self.on_open_project),
-            ("save-project", self.on_save_project),
-            ("save-project-as", self.on_save_project_as),
+    def _build_identity_apps_tab(self) -> Gtk.Widget:
+        scroll = Gtk.ScrolledWindow()
+        clamp = Adw.Clamp(maximum_size=900, margin_top=20, margin_bottom=20, margin_start=20, margin_end=20)
+        scroll.set_child(clamp)
+        vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18)
+        clamp.set_child(vbox)
+
+        igroup = Adw.PreferencesGroup(title="Distribution Identity &amp; SquashFS Compression")
+        vbox.append(igroup)
+        self.entry_distro_name = Adw.EntryRow(title="OS Display Name")
+        self.entry_distro_name.set_text(self.state["distro_name"])
+        self.entry_distro_name.connect("changed", self._on_identity_changed)
+        igroup.add(self.entry_distro_name)
+
+        self.entry_version = Adw.EntryRow(title="Version")
+        self.entry_version.set_text(self.state["version"])
+        self.entry_version.connect("changed", self._on_identity_changed)
+        igroup.add(self.entry_version)
+
+        self.entry_hostname = Adw.EntryRow(title="Live Hostname")
+        self.entry_hostname.set_text(self.state["hostname"])
+        igroup.add(self.entry_hostname)
+
+        self.row_compression = Adw.ComboRow(title="SquashFS Compression", model=Gtk.StringList.new(["zstd", "xz"]))
+        igroup.add(self.row_compression)
+
+        agroup = Adw.PreferencesGroup(title="Pre-Installed Applications", description="Toggle built-in apps off to purge during build, or enter extra apt packages below")
+        vbox.append(agroup)
+        self.entry_extra_pkgs = Adw.EntryRow(title="Install Extra Packages (space-separated)")
+        agroup.add(self.entry_extra_pkgs)
+        self.apps_list_box = Gtk.ListBox()
+        self.apps_list_box.add_css_class("boxed-list")
+        agroup.add(self.apps_list_box)
+        return scroll
+
+    def _apply_canvas_css(self):
+        tdir = self.ws.rootfs / "usr/share/themes" / self.state["gtk_theme"]
+        pal = extract_theme_palette(tdir) if tdir.is_dir() else extract_theme_palette(Path("/nonexistent"))
+        css = f"""
+        .desktop-stage {{ background-color: #181920; border-radius: 12px; border: 1px solid alpha(@borders, 0.7); }}
+        .sim-window {{ background-color: {pal['bg']}; color: {pal['fg']}; border-radius: 10px; box-shadow: 0 12px 32px rgba(0,0,0,0.45); }}
+        .sim-win-header {{ background-color: {pal['header']}; padding: 8px 12px; border-top-left-radius: 10px; border-top-right-radius: 10px; font-weight: bold; }}
+        .sim-dot-min {{ background-color: #f6d32d; border-radius: 6px; }}
+        .sim-dot-max {{ background-color: #33d17a; border-radius: 6px; }}
+        .sim-dot-close {{ background-color: #e01b24; border-radius: 6px; }}
+        .sim-accent-btn {{ background-color: {pal['accent']}; color: #fff; border-radius: 6px; padding: 6px 14px; font-weight: bold; }}
+        .sim-panel {{ background-color: {pal['panel']}; color: {pal['fg']}; padding: 4px 10px; }}
+        .grub-stage {{ background-color: #0d1117; border-radius: 10px; }}
+        .grub-title {{ color: #e6edf3; font-family: monospace; font-size: 16px; font-weight: bold; margin-bottom: 10px; }}
+        .grub-selected {{ background-color: {self.state['grub_highlight']}; color: #fff; font-family: monospace; padding: 4px 10px; border-radius: 4px; }}
+        .grub-item {{ color: #c9d1d9; font-family: monospace; padding: 4px 10px; }}
+        .plymouth-stage {{ background-color: #08090c; border-radius: 10px; }}
+        .plymouth-label {{ color: #e6edf3; font-size: 16px; font-weight: 600; }}
+        """
+        self._css_provider.load_from_data(css.encode("utf-8"))
+
+    def _sync_preview_widgets(self):
+        name, ver = self.state["distro_name"] or "Custom OS", self.state["version"] or "1.0"
+        self.lbl_panel_name.set_text(name)
+        self.lbl_sim_win_title.set_text(f"Welcome to {name}")
+        self.lbl_grub_header.set_text(f"GNU GRUB  —  {name} {ver}")
+        self.lbl_grub_entry1.set_text(f"▸ Start {name} (Live Session)")
+        self.lbl_plymouth_name.set_text(name)
+        for key, widget, setter in [
+            ("wallpaper_path", self.wallpaper_picture, "set_filename"),
+            ("grub_bg_path", self.grub_bg_pic, "set_filename"),
+            ("menu_icon_path", self.img_panel_logo, "set_from_file"),
+            ("plymouth_logo_path", self.img_plymouth_logo, "set_from_file"),
         ]:
-            act = Gio.SimpleAction.new(name, None)
-            act.connect("activate", cb)
-            self.add_action(act)
+            if self.state[key] and os.path.isfile(self.state[key]):
+                getattr(widget, setter)(self.state[key])
 
-    def _collect_project_data(self) -> dict:
-        return {
-            "format": "isoforge-project-v1",
-            "base_iso_path": self.base_iso_path,
-            "de_wallpaper_path": getattr(self, "de_wallpaper_path", ""),
-            "de_gtk_archive_path": getattr(self, "de_gtk_archive_path", ""),
-            "de_icon_archive_path": getattr(self, "de_icon_archive_path", ""),
-            "gtk_theme_name": self.gtk_theme_entry.get_text(),
-            "icon_theme_name": self.icon_theme_entry.get_text(),
-            "gdm_banner_text": self.gdm_banner_entry.get_text(),
-            "distro_name": self.brand_name_entry.get_text(),
-            "distro_version": self.brand_ver_entry.get_text(),
-            "hostname": self.brand_host_entry.get_text(),
-            "grub_timeout": int(self.grub_timeout_spin.get_value()),
-            "grub_bg_path": getattr(self, "grub_bg_path", ""),
-            "plymouth_logo_path": getattr(self, "plymouth_logo_path", ""),
-            "compression_idx": int(self.comp_combo.get_selected()),
-            "ram_mb": int(self.ram_spin.get_value()),
-            "cpus": int(self.cpu_spin.get_value()),
-            "vis_color_scheme": self._combo_get_value(self.vis_scheme_combo, ignore_default=False),
-            "vis_gtk_theme": self._combo_get_value(self.vis_gtk_combo),
-            "vis_icon_theme": self._combo_get_value(self.vis_icon_combo),
-            "vis_cursor_theme": self._combo_get_value(self.vis_cursor_combo),
-            "vis_wallpaper": self._combo_get_value(self.vis_wall_combo),
-            "vis_font_name": self.vis_font_entry.get_text().strip(),
-        }
+    def _on_identity_changed(self, *_):
+        self.state["distro_name"] = self.entry_distro_name.get_text().strip() or "Custom OS"
+        self.state["distro_id"] = slugify_project(self.state["distro_name"])
+        self.state["version"] = self.entry_version.get_text().strip() or "1.0"
+        self._sync_preview_widgets()
 
-    def _apply_project_data(self, data: dict):
-        proj_slug = data.get("distro_id") or data.get("distro_name") or "default"
-        self.ws.switch_project(proj_slug)
-        self.base_iso_path = data.get("base_iso_path", "")
-        self.de_wallpaper_path = data.get("de_wallpaper_path", "")
-        self.de_gtk_archive_path = data.get("de_gtk_archive_path", "")
-        self.de_icon_archive_path = data.get("de_icon_archive_path", "")
-        self.gtk_theme_entry.set_text(data.get("gtk_theme_name", ""))
-        self.icon_theme_entry.set_text(data.get("icon_theme_name", ""))
-        self.gdm_banner_entry.set_text(data.get("gdm_banner_text", ""))
-        self.brand_name_entry.set_text(data.get("distro_name", "ScaraLinux"))
-        self.brand_ver_entry.set_text(data.get("distro_version", "26.04 LTS"))
-        self.brand_host_entry.set_text(data.get("hostname", "scaralinux"))
-        self.grub_timeout_spin.set_value(data.get("grub_timeout", 5))
-        self.grub_bg_path = data.get("grub_bg_path", "")
-        self.plymouth_logo_path = data.get("plymouth_logo_path", "")
-        self.comp_combo.set_selected(data.get("compression_idx", 0))
-        self.ram_spin.set_value(data.get("ram_mb", 4096))
-        self.cpu_spin.set_value(data.get("cpus", 4))
-        self._auto_scan_visual_assets(silent=True)
-        self._combo_set_value(self.vis_scheme_combo, data.get("vis_color_scheme", "prefer-dark"))
-        self._combo_set_value(self.vis_gtk_combo, data.get("vis_gtk_theme", ""))
-        self._combo_set_value(self.vis_icon_combo, data.get("vis_icon_theme", ""))
-        self._combo_set_value(self.vis_cursor_combo, data.get("vis_cursor_theme", ""))
-        self._combo_set_value(self.vis_wall_combo, data.get("vis_wallpaper", ""))
-        self.vis_font_entry.set_text(data.get("vis_font_name", ""))
+    def _on_theme_changed(self, row, _):
+        if item := row.get_selected_item():
+            self.state["gtk_theme"] = item.get_string()
+            self._apply_canvas_css()
 
-    def _load_project_from_path(self, fpath: str):
-        with open(fpath, "r", encoding="utf-8") as fh:
-            data = json.load(fh)
-        self._apply_project_data(data)
-        self.current_project_file = fpath
-        self.refresh_workspace_status()
+    def _on_panel_pos_changed(self, row, _):
+        self.sim_panel.set_valign(Gtk.Align.START if row.get_selected() == 1 else Gtk.Align.END)
 
-        if (self.ws.rootfs / "bin/bash").exists():
-            self.set_progress(1.0, f"Loaded project: {os.path.basename(fpath)} (workspace ready)")
+    def _on_canvas_image_drop(self, _t, value, _x, _y):
+        if isinstance(value, Gio.File) and (p := value.get_path()) and p.lower().endswith((".png", ".jpg", ".jpeg", ".webp")):
+            self.state["wallpaper_path"] = p
+            self._sync_preview_widgets()
+            self._toast(f"Applied wallpaper: {os.path.basename(p)}")
+            return True
+        return False
+
+    def _on_welcome_iso_drop(self, _t, value, _x, _y):
+        if isinstance(value, Gio.File) and (p := value.get_path()) and p.lower().endswith(".iso"):
+            self._load_and_extract_iso(p)
+            return True
+        return False
+
+    def _pick_file_for(self, key: str, title: str, patterns: list[str]):
+        dlg = Gtk.FileDialog(title=title)
+        flt = Gtk.FileFilter(name=title)
+        for pat in patterns:
+            flt.add_pattern(pat)
+        st = Gio.ListStore.new(Gtk.FileFilter)
+        st.append(flt)
+        dlg.set_filters(st)
+        dlg.open(self, None, lambda d, r: (f := d.open_finish(r)) and f.get_path() and (self.state.update({key: f.get_path()}) or self._sync_preview_widgets()))
+
+    def _on_wall_thumb_selected(self, _flow, child):
+        if (p := getattr(child, "wall_path", "")) and os.path.isfile(p):
+            self.state["wallpaper_path"] = p
+            self._sync_preview_widgets()
+
+    def _on_choose_iso(self, _btn):
+        dlg = Gtk.FileDialog(title="Select Base Linux ISO")
+        flt = Gtk.FileFilter(name="ISO Images (*.iso)")
+        flt.add_pattern("*.iso")
+        st = Gio.ListStore.new(Gtk.FileFilter)
+        st.append(flt)
+        dlg.set_filters(st)
+        dlg.open(self, None, lambda d, r: (f := d.open_finish(r)) and f.get_path() and self._load_and_extract_iso(f.get_path()))
+
+    def _hydrate_from_rootfs(self):
+        os_rel = self.ws.rootfs / "etc/os-release"
+        if os_rel.is_file():
+            txt = os_rel.read_text(errors="ignore")
+            if m := re.search(r"^NAME=\"?([^\"\n]+)\"?", txt, re.M):
+                self.state["distro_name"] = m.group(1).strip()
+                self.state["distro_id"] = slugify_project(self.state["distro_name"])
+            if m := re.search(r"^VERSION_ID=\"?([^\"\n]+)\"?", txt, re.M):
+                self.state["version"] = m.group(1).strip()
+        hn = self.ws.rootfs / "etc/hostname"
+        if hn.is_file() and (val := hn.read_text(errors="ignore").strip()):
+            self.state["hostname"] = val
+
+    def _resume_workspace(self, slug: str):
+        try:
+            self.ws.switch_project(slug)
+            self.is_extracted = True
+            self._hydrate_from_rootfs()
+            for pf in sorted(Path.home().glob("*.isoforge")):
+                data = json.loads(pf.read_text())
+                if data.get("workspace_slug") == slug or data.get("distro_id") == self.state.get("distro_id"):
+                    self.state.update(data)
+                    break
+            self._scan_guest_assets()
+            self._restore_state_to_ui()
+            self._enter_studio_mode(f"Resumed {self.state['distro_name']} ({self.ws.root.name})")
+            self._toast(f"Restored {self.state['distro_name']}")
+        except Exception as exc:
+            import traceback; traceback.print_exc()
+            self._toast(f"Resume error: {exc}")
+
+    def _load_and_extract_iso(self, iso_path: str):
+        ok, msg = self._run_preflight_checks(iso_path)
+        self._log(msg + "\n")
+        if not ok:
+            self._toast(msg)
             return
+        self.iso_path = iso_path
+        self.ws.switch_project(slugify_project(Path(iso_path).stem))
+        self.lbl_bottom_status.set_text(f"Unpacking {os.path.basename(iso_path)}...")
+        self.progress_bar.set_visible(True)
+        self.progress_bar.set_fraction(0.05)
+        self.log_toggle.set_active(True)
 
-        if self.base_iso_path and os.path.isfile(self.base_iso_path):
-            self.set_progress(0.05, f"Loaded {os.path.basename(fpath)} — re-extracting base ISO...")
-            self.halt_btn.set_sensitive(True)
+        def worker():
+            try:
+                self.ws.init_dirs()
+                self.ws.extract_iso(iso_path, lambda f, s: GLib.idle_add(self._on_progress, f, s), lambda m: GLib.idle_add(self._log, m))
+                GLib.idle_add(self._on_extract_finished, True, f"Loaded {os.path.basename(iso_path)}  •  Workspace: {self.ws.root}")
+            except Exception as exc:
+                GLib.idle_add(self._on_extract_finished, False, f"Extraction error: {exc}")
 
-            def _reextract():
-                try:
-                    self.ws.extract_iso(self.base_iso_path, self.set_progress, self.log_line)
-                finally:
-                    GLib.idle_add(self.halt_btn.set_sensitive, False)
-                    GLib.idle_add(self.refresh_workspace_status)
+        threading.Thread(target=worker, daemon=True).start()
 
-            threading.Thread(target=_reextract, daemon=True).start()
-        elif self.base_iso_path:
-            self.set_progress(0.0, f"Loaded {os.path.basename(fpath)}, but base ISO was not found at: {self.base_iso_path}")
+    def _on_extract_finished(self, success: bool, msg: str):
+        self.progress_bar.set_visible(False)
+        self._toast(msg)
+        if success:
+            self.is_extracted = True
+            self._scan_guest_assets()
+            self._enter_studio_mode(msg)
         else:
-            self.set_progress(1.0, f"Loaded project: {os.path.basename(fpath)} (no base ISO saved)")
+            self.lbl_bottom_status.set_text(msg)
 
-    def _write_project_file(self, fpath: str):
-        if not fpath.endswith(".isoforge"):
-            fpath += ".isoforge"
-        with open(fpath, "w", encoding="utf-8") as fh:
-            json.dump(self._collect_project_data(), fh, indent=2)
-        self.current_project_file = fpath
-        self.set_progress(1.0, f"Project saved: {os.path.basename(fpath)}")
+    def _scan_guest_assets(self):
+        rootfs = self.ws.rootfs
+        if not rootfs.is_dir():
+            return
+        try:
+            assets = self.nspawn.scan_rootfs_assets()
+        except Exception:
+            assets = {}
+        for attr, sub, model in [("themes", "usr/share/themes", self.theme_model), ("icons", "usr/share/icons", self.icon_model)]:
+            items = assets.get(attr) or (sorted(d.name for d in (rootfs / sub).iterdir() if d.is_dir()) if (rootfs / sub).is_dir() else [])
+            if items:
+                model.splice(0, model.get_n_items(), items)
 
-    def on_new_project(self, *_args):
-        self.current_project_file = None
-        self._apply_project_data({})
-        self.set_progress(0.0, "Started new unsaved project.")
+        while c := self.wall_flow.get_first_child():
+            self.wall_flow.remove(c)
+        if (bg_dir := rootfs / "usr/share/backgrounds").is_dir():
+            imgs = [p for p in bg_dir.rglob("*") if p.suffix.lower() in (".png", ".jpg", ".jpeg")][:9]
+            for ip in imgs:
+                pic = Gtk.Picture.new_for_filename(str(ip))
+                pic.set_size_request(88, 54)
+                pic.set_content_fit(Gtk.ContentFit.COVER)
+                fc = Gtk.FlowBoxChild(child=pic)
+                fc.wall_path = str(ip)
+                self.wall_flow.append(fc)
+            if imgs and not self.state["wallpaper_path"]:
+                self.state["wallpaper_path"] = str(imgs[0])
+                self._sync_preview_widgets()
 
-    def on_open_project(self, *_args):
-        dlg = Gtk.FileDialog(title="Open IsoForge Project")
-        f_filter = Gtk.FileFilter()
-        f_filter.set_name("IsoForge Projects (*.isoforge)")
-        f_filter.add_pattern("*.isoforge")
-        filters = Gio.ListStore.new(Gtk.FileFilter)
-        filters.append(f_filter)
-        dlg.set_filters(filters)
+        while r := self.apps_list_box.get_first_child():
+            self.apps_list_box.remove(r)
+        if (apps_dir := rootfs / "usr/share/applications").is_dir():
+            seen = set()
+            for df in sorted(apps_dir.glob("*.desktop"))[:40]:
+                txt = df.read_text(errors="ignore")
+                if "NoDisplay=true" in txt or not (m := re.search(r"^Name=(.+)$", txt, re.M)):
+                    continue
+                title = m.group(1).strip()
+                if title in seen:
+                    continue
+                seen.add(title)
+                arow = Adw.SwitchRow(title=title, subtitle=df.name, active=True)
+                arow.connect("notify::active", self._on_app_toggled, df.stem.lower())
+                self.apps_list_box.append(arow)
 
-        def _done(d, r):
+    def _on_app_toggled(self, row, _, pkg: str):
+        rem = set(self.state["removed_packages"])
+        rem.discard(pkg) if row.get_active() else rem.add(pkg)
+        self.state["removed_packages"] = sorted(rem)
+
+    def _on_launch_visual_editor(self, _btn):
+        self.log_toggle.set_active(True)
+        threading.Thread(target=lambda: self.nspawn.launch_visual_editor(lambda f, s: GLib.idle_add(self._on_progress, f, s), lambda m: GLib.idle_add(self._log, m)), daemon=True).start()
+
+    def _on_build_iso(self, _btn):
+        self.btn_build.set_sensitive(False)
+        self.progress_bar.set_visible(True)
+        self.log_toggle.set_active(True)
+        self.lbl_bottom_status.set_text("Applying visual customizations and mastering ISO...")
+        dname = self.entry_distro_name.get_text().strip() or "ScaraLinux"
+        dver = self.entry_version.get_text().strip() or "1.0"
+        host = self.entry_hostname.get_text().strip() or "scaralinux-live"
+        tout = int(self.row_timeout.get_value())
+        gbg, plogo, wpath = self.state["grub_bg_path"], self.state["plymouth_logo_path"], self.state["wallpaper_path"]
+        gtheme = self.row_gtk_theme.get_selected_item().get_string() if self.row_gtk_theme.get_selected_item() else self.state["gtk_theme"]
+        itheme = self.row_icon_theme.get_selected_item().get_string() if self.row_icon_theme.get_selected_item() else self.state["icon_theme"]
+        banner = self.entry_gdm_banner.get_text().strip()
+        comp = self.row_compression.get_selected_item().get_string() if self.row_compression.get_selected_item() else "zstd"
+        rem_pkgs, ext_pkgs = list(self.state["removed_packages"]), self.entry_extra_pkgs.get_text().strip()
+
+        def worker():
             try:
-                gfile = d.open_finish(r)
-                if gfile and gfile.get_path():
-                    fpath = gfile.get_path()
-                    self._load_project_from_path(fpath)
-            except Exception as e:
-                self.set_progress(0.0, f"Could not open project: {e}")
+                pcb = lambda f, s: GLib.idle_add(self._on_progress, f, s)
+                lcb = lambda m: GLib.idle_add(self._log, m)
+                self.nspawn.apply_desktop_customization(wpath, self.state["gtk_archive_path"], self.state["icon_archive_path"], gtheme, itheme, banner, pcb, lcb)
+                self.nspawn.apply_branding(dname, dver, host, tout, gbg, plogo, pcb, lcb)
+                cmds = []
+                if rem_pkgs:
+                    cmds += [f"DEBIAN_FRONTEND=noninteractive apt-get purge -y {' '.join(rem_pkgs)} || true", "DEBIAN_FRONTEND=noninteractive apt-get autoremove -y || true"]
+                if ext_pkgs:
+                    cmds.append(f"apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y {ext_pkgs}")
+                if cmds:
+                    self.nspawn.run_commands("Updating Guest Packages", cmds, pcb, lcb)
+                self.ws.build_iso(self.output_iso, comp, pcb, lcb)
+                GLib.idle_add(self._on_build_finished, True, f"ISO saved cleanly to {self.output_iso}")
+            except Exception as exc:
+                import traceback; traceback.print_exc(); GLib.idle_add(self._log, traceback.format_exc()); GLib.idle_add(self._on_build_finished, False, f"Build failed: {exc}")
 
-        dlg.open(self, None, _done)
+        threading.Thread(target=worker, daemon=True).start()
 
-    def on_save_project(self, *_args, after_save=None):
-        if self.current_project_file:
-            self._write_project_file(self.current_project_file)
-            if after_save:
-                after_save()
-        else:
-            self.on_save_project_as(after_save=after_save)
+    def _on_build_finished(self, success: bool, msg: str):
+        self.btn_build.set_sensitive(True)
+        self.progress_bar.set_visible(False)
+        self.lbl_bottom_status.set_text(msg)
+        self._toast(msg)
+        if success and os.path.isfile(self.output_iso):
+            self.btn_qemu.set_sensitive(True)
 
-    def on_save_project_as(self, *_args, after_save=None):
-        dlg = Gtk.FileDialog(title="Save IsoForge Project As")
-        default_name = (self.brand_name_entry.get_text().strip() or "ScaraLinux") + ".isoforge"
-        dlg.set_initial_name(default_name)
+    def _on_open_chroot(self, _btn):
+        import shutil, subprocess
+        term = next((t for t in ("gnome-terminal", "xfce4-terminal", "konsole", "x-terminal-emulator") if shutil.which(t)), None)
+        if term:
+            subprocess.Popen([term, "--", "pkexec", "systemd-nspawn", "-D", str(self.ws.rootfs), "/bin/bash"])
 
-        def _done(d, r):
+    def _on_test_qemu(self, _btn):
+        if not os.path.isfile(self.output_iso):
+            self._toast("Build an ISO first before launching QEMU.")
+            return
+        self.log_toggle.set_active(True)
+        threading.Thread(target=lambda: self.qemu.launch(4096, 4, lambda f, s: GLib.idle_add(self._on_progress, f, s), lambda m: GLib.idle_add(self._log, m)), daemon=True).start()
+        self._toast("Launched QEMU preview...")
+
+    def _select_combo_str(self, combo, value: str):
+        model = combo.get_model()
+        if not model or not value:
+            return
+        for i in range(model.get_n_items()):
+            if model.get_string(i) == value:
+                combo.set_selected(i)
+                return
+
+    def _sync_ui_to_state(self):
+        self.state["distro_name"] = self.entry_distro_name.get_text().strip() or "Custom OS"
+        self.state["distro_id"] = slugify_project(self.state["distro_name"])
+        self.state["version"] = self.entry_version.get_text().strip() or "1.0"
+        self.state["hostname"] = self.entry_hostname.get_text().strip() or "custom-live"
+        self.state["gdm_banner_text"] = self.entry_gdm_banner.get_text().strip()
+        self.state["grub_timeout"] = int(self.row_timeout.get_value())
+        self.state["panel_position"] = "top" if self.row_panel_pos.get_selected() == 1 else "bottom"
+        self.state["extra_packages"] = self.entry_extra_pkgs.get_text().strip()
+        if item := self.row_gtk_theme.get_selected_item():
+            self.state["gtk_theme"] = item.get_string()
+        if item := self.row_icon_theme.get_selected_item():
+            self.state["icon_theme"] = item.get_string()
+        if item := self.row_compression.get_selected_item():
+            self.state["compression"] = item.get_string()
+        self.state["workspace_slug"] = self.ws.root.name.removeprefix("isoforge-")
+
+    def _restore_state_to_ui(self):
+        self.entry_distro_name.set_text(self.state.get("distro_name", "ScaraLinux"))
+        self.entry_version.set_text(self.state.get("version", "1.0"))
+        self.entry_hostname.set_text(self.state.get("hostname", "scaralinux-live"))
+        self.entry_gdm_banner.set_text(self.state.get("gdm_banner_text", ""))
+        self.row_timeout.set_value(float(self.state.get("grub_timeout", 5)))
+        self.row_panel_pos.set_selected(1 if self.state.get("panel_position") == "top" else 0)
+        self.entry_extra_pkgs.set_text(self.state.get("extra_packages", ""))
+        self._select_combo_str(self.row_gtk_theme, self.state.get("gtk_theme", ""))
+        self._select_combo_str(self.row_icon_theme, self.state.get("icon_theme", ""))
+        self._select_combo_str(self.row_compression, self.state.get("compression", "zstd"))
+        removed = set(self.state.get("removed_packages", []))
+        row = self.apps_list_box.get_first_child()
+        while row:
+            pkg = Path(row.get_subtitle() or "").stem.lower()
+            if pkg:
+                row.set_active(pkg not in removed)
+            row = row.get_next_sibling()
+        self._apply_canvas_css()
+        self._sync_preview_widgets()
+
+    def _on_save_project(self, _btn):
+        self._sync_ui_to_state()
+        out = Path.home() / f"{self.state['distro_id']}.isoforge"
+        out.write_text(json.dumps(self.state, indent=2))
+        self._toast(f"Saved all customizations to {out}")
+
+    def _on_load_project(self, _btn):
+        dlg = Gtk.FileDialog(title="Open .isoforge Project")
+        def done(d, r):
             try:
-                gfile = d.save_finish(r)
-                if gfile and gfile.get_path():
-                    self._write_project_file(gfile.get_path())
-                    if after_save:
-                        after_save()
-            except Exception:
-                pass
+                if (f := d.open_finish(r)) and f.get_path():
+                    self.state.update(json.loads(Path(f.get_path()).read_text()))
+                    slug = self.state.get("workspace_slug") or self.state.get("distro_id", "default")
+                    self.ws.switch_project(slug)
+                    if not (self.ws.rootfs / "usr").is_dir():
+                        pop = sorted(Path("/var/tmp").glob("isoforge-*/rootfs/usr"))
+                        if pop:
+                            self.ws.switch_project(pop[0].parent.parent.name.removeprefix("isoforge-"))
+                    if (self.ws.rootfs / "usr").is_dir():
+                        self.is_extracted = True
+                        self._scan_guest_assets()
+                        self._enter_studio_mode(f"Loaded project: {self.state['distro_name']} ({self.ws.root.name})")
+                    self._restore_state_to_ui()
+                    self._toast(f"Restored customizations for {self.state['distro_name']}")
+            except Exception as exc:
+                self._toast(f"Could not load project: {exc}")
+        dlg.open(self, None, done)
 
-        dlg.save(self, None, _done)
+    def _run_preflight_checks(self, iso_path: str = "") -> tuple[bool, str]:
+        free_gb = get_free_space_gb("/var/tmp")
+        if free_gb < 15.0:
+            return False, f"Low disk space on /var/tmp ({free_gb:.1f} GB free; 15 GB recommended)."
+        if iso_path and os.path.isfile(iso_path):
+            info = inspect_iso_layout(iso_path)
+            if not info.get("supported"):
+                return False, f"Unsupported ISO layout: {info.get('error', 'Unknown')}"
+            return True, f"Pre-flight OK: {info['layout']} layout detected ({free_gb:.1f} GB free)."
+        return True, f"Pre-flight OK ({free_gb:.1f} GB free on /var/tmp)."
 
-    def _cleanup_and_exit(self):
-        self.qemu.stop()
-        self.set_progress(None, "Deleting temporary files before exiting...")
+    def _on_progress(self, frac: float, status: str):
+        if frac is not None:
+            self.progress_bar.set_fraction(max(0.0, min(1.0, float(frac))))
+        if status:
+            self.lbl_bottom_status.set_text(status)
 
-        def _worker():
-            try:
-                self.ws.cleanup(self.set_progress, self.log_line)
-            finally:
-                self._allow_close = True
-                GLib.idle_add(self.close)
+    def _log(self, text: str):
+        self.log_buffer.insert(self.log_buffer.get_end_iter(), text)
 
-        threading.Thread(target=_worker, daemon=True).start()
-
-    def _on_close_request(self, _win):
-        if self._allow_close:
-            return False
-
-        usage = self.ws.get_disk_usage()
-        has_temp = (self.ws.rootfs / "bin/bash").exists() or usage not in ("0", "0B", "Unknown")
-        if not has_temp:
-            return False
-
-        dlg = Adw.MessageDialog(
-            transient_for=self,
-            heading="Clean Temporary Files Before Exiting?",
-            body=f"Temporary workspace files are using {usage} in /var/tmp/isoforge-*.\nYour exported ~/IsoForge-Custom.iso will be kept."
-        )
-        dlg.add_response("cancel", "Cancel")
-        dlg.add_response("keep_exit", "Keep Files & Exit")
-        dlg.add_response("save_clean", "Save & Clean")
-        dlg.add_response("clean_exit", "Delete & Exit")
-        dlg.set_response_appearance("clean_exit", Adw.ResponseAppearance.DESTRUCTIVE)
-        dlg.set_response_appearance("keep_exit", Adw.ResponseAppearance.SUGGESTED)
-        dlg.set_default_response("keep_exit")
-        dlg.set_close_response("cancel")
-
-        def _on_resp(_d, resp):
-            if resp == "keep_exit":
-                self._allow_close = True
-                self.close()
-            elif resp == "clean_exit":
-                self._cleanup_and_exit()
-            elif resp == "save_clean":
-                self.on_save_project(after_save=self._cleanup_and_exit)
-
-        dlg.connect("response", _on_resp)
-        dlg.present()
-        return True
+    def _toast(self, msg: str):
+        self.toast_overlay.add_toast(Adw.Toast(title=msg))
 
 
-class IsoForgeApp(Adw.Application):
+class IsoForgeApplication(Adw.Application):
     def __init__(self):
-        super().__init__(
-            application_id="org.isoforge.Studio",
-            flags=Gio.ApplicationFlags.HANDLES_OPEN,
-        )
-
-    def _get_or_create_window(self):
-        win = self.props.active_window
-        if not win:
-            win = IsoForgeWindow(self)
-        return win
+        super().__init__(application_id=APP_ID, flags=Gio.ApplicationFlags.FLAGS_NONE)
 
     def do_activate(self):
-        win = self._get_or_create_window()
+        win = self.props.active_window or IsoForgeVisualWindow(self)
         win.present()
-
-    def do_open(self, files, _n_files, _hint):
-        win = self._get_or_create_window()
-        win.present()
-        if files:
-            fpath = files[0].get_path()
-            if fpath and os.path.isfile(fpath):
-                try:
-                    win._load_project_from_path(fpath)
-                except Exception as e:
-                    win.set_progress(0.0, f"Could not open project: {e}")
 
 
 if __name__ == "__main__":
-    if "--flush" in sys.argv:
-        ws = SafeWorkspace()
-        print(f"Flushing {ws.get_disk_usage()} from /var/tmp/isoforge-*...")
-        ws.cleanup()
-        print(f"Done. Remaining usage: {ws.get_disk_usage()}")
-        sys.exit(0)
-
-    IsoForgeApp().run(sys.argv)
+    raise SystemExit(IsoForgeApplication().run(None))

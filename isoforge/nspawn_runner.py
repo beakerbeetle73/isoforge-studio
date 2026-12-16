@@ -355,7 +355,7 @@ fi
 
 
 if [ -f /usr/share/applications/ubiquity.desktop ]; then
-    sed -i "s/Install Linux Mint/Install {distro_name}/g; s/Linux Mint/{distro_name}/g" /usr/share/applications/ubiquity.desktop
+    sed -i "s/Install Linux Mint/Install {distro_name}/g; s/Linux Mint/{distro_name}/g; s/Zorin OS/{distro_name}/g; s/Zorin/{distro_name}/g" /usr/share/applications/ubiquity.desktop
 fi
 
 # 3. Install Plymouth Splash Watermark & GDM Login Logo if provided
@@ -365,6 +365,9 @@ if [ -f /var/tmp/brand-logo.png ]; then
     cp -f /var/tmp/brand-logo.png /usr/share/plymouth/ubuntu-logo.png
     cp -f /var/tmp/brand-logo.png /usr/share/pixmaps/ubuntu-logo-icon.png
     cp -f /var/tmp/brand-logo.png /usr/share/pixmaps/scaralinux-logo.png
+    for d in /usr/share/plymouth/themes/zorin*; do [ -d "$d" ] && cp -f /var/tmp/brand-logo.png "$d/logo.png" && cp -f /var/tmp/brand-logo.png "$d/watermark.png"; done
+    for f in /usr/share/icons/hicolor/*/apps/start-here.png /usr/share/icons/Zorin*/**/zorin-menu*; do [ -f "$f" ] && cp -f /var/tmp/brand-logo.png "$f"; done
+    gtk-update-icon-cache -f /usr/share/icons/hicolor 2>/dev/null || true
     if [ -f /usr/share/cinnamon/applets/menu@cinnamon.org/metadata.json ]; then
         sed -i 's|"icon": *"[^"]*"|"icon": "/usr/share/pixmaps/scaralinux-logo.png"|g' /usr/share/cinnamon/applets/menu@cinnamon.org/metadata.json
     fi
@@ -480,6 +483,15 @@ fi
 
 WALL_FILE=$(ls -1 /usr/share/backgrounds/isoforge/default-wallpaper.* 2>/dev/null | head -n 1)
 if [ -n "$WALL_FILE" ]; then
+    cat << EOF > /usr/share/glib-2.0/schemas/99_isoforge-custom.gschema.override
+[org.gnome.desktop.background]
+picture-uri='file://$WALL_FILE'
+picture-uri-dark='file://$WALL_FILE'
+picture-options='zoom'
+[org.gnome.desktop.screensaver]
+picture-uri='file://$WALL_FILE'
+EOF
+    glib-compile-schemas /usr/share/glib-2.0/schemas/ 2>/dev/null || true
     # Deepin DDE
     [ -d /usr/share/wallpapers/deepin ] && cp -f "$WALL_FILE" /usr/share/wallpapers/deepin/desktop.jpg
     [ -d /usr/share/backgrounds/deepin ] && cp -f "$WALL_FILE" /usr/share/backgrounds/deepin/desktop.jpg
